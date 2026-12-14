@@ -19,8 +19,10 @@ interface ExportModalProps {
   layout: LayoutMode;
   fitMode: FitMode;
   splitRatio: number;
-  offsetSec: number;
-  speed: number;
+  mvStartSec: number;
+  practiceStartSec: number;
+  mvSpeed: number;
+  practiceSpeed: number;
   loopA: number | null;
   loopB: number | null;
   mirrorTop: boolean;
@@ -43,8 +45,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   layout,
   fitMode,
   splitRatio,
-  offsetSec,
-  speed,
+  mvStartSec,
+  practiceStartSec,
+  mvSpeed,
+  practiceSpeed,
   loopA,
   loopB,
   mirrorTop,
@@ -106,7 +110,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     const startMvSec =
       rangeMode === 'ab' && hasLoopRange && loopA !== null
         ? loopA
-        : Math.max(0, loopA !== null ? loopA : currentMvTime);
+        : Math.max(0, mvStartSec > 0 ? mvStartSec : currentMvTime);
     const endMvSec =
       rangeMode === 'ab' && hasLoopRange && loopB !== null
         ? loopB
@@ -120,8 +124,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       layout,
       fitMode,
       splitRatio,
-      offsetSec,
-      speed,
+      mvStartSec,
+      practiceStartSec,
+      mvSpeed,
+      practiceSpeed,
       startMvSec,
       endMvSec,
       mirrorTop,
@@ -251,14 +257,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <div className="flex items-center justify-between">
                 <span className="text-cocoa font-bold">目前對齊設定</span>
                 <span className="font-mono font-extrabold text-ink">
-                  {layout === 'vertical' ? '上下 720×1280' : '左右 1280×720'} · {speed}x
+                  {layout === 'vertical' ? '上下 720×1280' : '左右 1280×720'} · MV {mvSpeed}x / 我的 {practiceSpeed}x
                 </span>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-cocoa font-bold">時間差 / 鏡像</span>
+                <span className="text-cocoa font-bold">各自起點 / 鏡像</span>
                 <span className="font-mono font-bold text-cocoa">
-                  Offset {offsetSec >= 0 ? '+' : ''}
-                  {offsetSec.toFixed(2)}s · {mirrorTop ? 'MV鏡像 ' : ''}
+                  MV {formatTimecode(mvStartSec, false)} ↔ 我的 {formatTimecode(practiceStartSec, false)} · {mirrorTop ? 'MV鏡像 ' : ''}
                   {mirrorBottom ? '練習鏡像' : !mirrorTop ? '無鏡像' : ''}
                 </span>
               </div>
@@ -294,8 +299,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                       : 'bg-card border-line text-oatgray'
                   }`}
                 >
-                  <div>🎬 從目前／A點往後</div>
-                  <div className="font-mono text-[11px] mt-0.5">錄製中隨時可按完成</div>
+                  <div>🎬 從設定起點往後</div>
+                  <div className="font-mono text-[11px] mt-0.5">
+                    從 MV {formatTimecode(mvStartSec, false)} 開始（隨時可停）
+                  </div>
                 </button>
               </div>
             </div>
@@ -343,7 +350,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               className="btn-butter w-full py-3 text-sm font-extrabold flex items-center justify-center gap-2"
             >
               <Download className="w-4 h-4" />
-              開始合成並排對比影片 ({speed}x)
+              開始合成並排對比影片（MV {mvSpeed}x / 我的 {practiceSpeed}x）
             </button>
 
             <button
@@ -362,7 +369,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               🎬
             </div>
             <div className="space-y-1">
-              <div className="text-sm font-extrabold text-ink">正在即時合成對比影片（{speed}x）</div>
+              <div className="text-sm font-extrabold text-ink">
+                正在即時合成對比影片（MV {mvSpeed}x / 我的 {practiceSpeed}x）
+              </div>
               <div className="text-xs text-oatgray font-mono">
                 {elapsedSec.toFixed(1)}s / {totalSec.toFixed(1)}s · {progressPct}%
               </div>

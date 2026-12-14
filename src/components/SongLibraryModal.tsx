@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Music, Plus, Trash2, X } from 'lucide-react';
 import { SongPreset } from '../types/dance';
+import { formatTimecode } from '../utils/youtube';
 
 interface SongLibraryModalProps {
   open: boolean;
@@ -98,8 +99,8 @@ export const SongLibraryModal: React.FC<SongLibraryModalProps> = ({
                   <div className="text-[11px] text-oatgray flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
                     <span>{song.sourceMode === 'youtube' ? '▶ YouTube' : '🎬 本機 MV'}</span>
                     <span className="font-mono">
-                      Offset {song.offsetSec >= 0 ? '+' : ''}
-                      {song.offsetSec.toFixed(2)}s
+                      起點 {formatTimecode(song.mvStartSec ?? 0, false)} ↔{' '}
+                      {formatTimecode(song.practiceStartSec ?? 0, false)}
                     </span>
                     <span>{song.notes.length} 則筆記</span>
                   </div>

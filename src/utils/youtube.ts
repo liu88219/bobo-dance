@@ -95,16 +95,34 @@ export function computeOffsetFromAnchors(mvAnchorSec: number, practiceAnchorSec:
 }
 
 /**
- * Compute target practice video timestamp for a given MV timestamp & offsetSec.
+ * Compute target practice video timestamp given:
+ * - Current MV timestamp (`mvTimeSec`)
+ * - MV start anchor (`mvStartSec`) & Practice start anchor (`practiceStartSec`)
+ * - Respective playback speeds (`mvSpeed`, `practiceSpeed`)
+ *
+ * Math: elapsedWallTime = (mvTimeSec - mvStartSec) / mvSpeed
+ *       practiceTime    = practiceStartSec + elapsedWallTime * practiceSpeed
  */
-export function computePracticeTime(
+export function computeSyncedPracticeTime(
   mvTimeSec: number,
-  offsetSec: number,
+  mvStartSec: number,
+  practiceStartSec: number,
+  mvSpeed = 1,
+  practiceSpeed = 1,
   practiceDuration?: number
-): { targetSec: number; isBeforeStart: boolean; isAfterEnd: boolean } {
-  const raw = mvTimeSec + offsetSec;
+): { targetSec: number; isBeforeStart: boolean; isAfterEnd: boolean; waitWallSec: number } {
+  const safeMvSpeed = mvSpeed > 0 ? mvSpeed : 1;
+  const safePrSpeed = practiceSpeed > 0 ? practiceSpeed : 1;
+  const elapsedWall = (mvTimeSec - mvStartSec) / safeMvSpeed;
+  const raw = practiceStartSec + elapsedWall * safePrSpeed;
+
   if (raw < 0) {
-    return { targetSec: 0, isBeforeStart: true, isAfterEnd: false };
+    return {
+      targetSec: 0,
+      isBeforeStart: true,
+      isAfterEnd: false,
+      waitWallSec: Math.abs(raw) / safePrSpeed,
+    };
   }
   if (
     typeof practiceDuration === 'number' &&
@@ -112,9 +130,40 @@ export function computePracticeTime(
     practiceDuration > 0 &&
     raw > practiceDuration
   ) {
-    return { targetSec: practiceDuration, isBeforeStart: false, isAfterEnd: true };
+    return {
+      targetSec: practiceDuration,
+      isBeforeStart: false,
+      isAfterEnd: true,
+      waitWallSec: 0,
+    };
   }
-  return { targetSec: raw, isBeforeStart: false, isAfterEnd: false };
+  return {
+    targetSec: raw,
+    isBeforeStart: false,
+    isAfterEnd: false,
+    waitWallSec: 0,
+  };
+}
+
+/**
+ * Legacy helper kept for backward compatibility.
+ */
+export function computePracticeTime(
+  mvTimeSec: number,
+  offsetSec: number,
+  practiceDuration?: number
+): { targetSec: number; isBeforeStart: boolean; isAfterEnd: boolean } {
+  const res = computeSyncedPracticeTime(mvTimeSec, 0, offsetSec, 1, 1, practiceDuration);
+  return {
+    targetSec: res.targetSec,
+    isBeforeStart: res.isBeforeStart,
+    isAfterEnd: res.isAfterEnd,
+  };
+}
+
+export function clampSpeed(rate: number): number {
+  const clamped = Math.max(0.25, Math.min(1.5, rate));
+  return Math.round(clamped * 100) / 100;
 }
 
 export function formatTimecode(sec: number, showCentiseconds = true): string {

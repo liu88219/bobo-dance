@@ -1,4 +1,5 @@
 import { AudioMode, FitMode, LayoutMode } from '../types/dance';
+import { computeSyncedPracticeTime } from '../utils/youtube';
 
 export interface ExportComparisonOptions {
   mvUrl: string;
@@ -6,8 +7,10 @@ export interface ExportComparisonOptions {
   layout: LayoutMode;
   fitMode: FitMode;
   splitRatio: number;
-  offsetSec: number;
-  speed: number;
+  mvStartSec: number;
+  practiceStartSec: number;
+  mvSpeed: number;
+  practiceSpeed: number;
   startMvSec: number;
   endMvSec: number;
   mirrorTop: boolean;
@@ -245,7 +248,16 @@ export function startComparisonExport(options: ExportComparisonOptions): ExportC
 
     try {
       const startMv = Math.max(0, options.startMvSec);
-      const startPr = Math.max(0, startMv + options.offsetSec);
+      const mvRate = Math.max(0.25, Math.min(2, options.mvSpeed || 1));
+      const prRate = Math.max(0.25, Math.min(2, options.practiceSpeed || 1));
+      const initialSync = computeSyncedPracticeTime(
+        startMv,
+        options.mvStartSec,
+        options.practiceStartSec,
+        mvRate,
+        prRate
+      );
+      const startPr = Math.max(0, initialSync.targetSec);
       await Promise.all([waitLoadedAndSeek(mvVid, startMv), waitLoadedAndSeek(prVid, startPr)]);
 
       if (cancelled) throw new Error('已取消匯出');
@@ -325,9 +337,10 @@ export function startComparisonExport(options: ExportComparisonOptions): ExportC
         recorder.onerror = () => reject(new Error('影片合成過程中發生錯誤'));
       });
 
-      const rate = Math.max(0.25, Math.min(2, options.speed || 1));
-      mvVid.playbackRate = rate;
-      prVid.playbackRate = rate;
+      mvVid.playbackRate = mvRate;
+      prVid.playbackRate = prRate;
+      const speedBadgeText =
+        Math.abs(mvRate - prRate) < 0.005 ? `${mvRate}x` : `MV ${mvRate}x / 練習 ${prRate}x`;
 
       const footerH = 44;
       const gap = 8;
@@ -404,7 +417,7 @@ export function startComparisonExport(options: ExportComparisonOptions): ExportC
 
         ctx.fillStyle = '#F2CA62';
         ctx.textAlign = 'right';
-        ctx.fillText(`${rate}x  |  ${mvVid.currentTime.toFixed(1)}s`, canvas.width - 18, usableH + footerH / 2);
+        ctx.fillText(`${speedBadgeText}  |  ${mvVid.currentTime.toFixed(1)}s`, canvas.width - 18, usableH + footerH / 2);
       };
 
       // Paint first frame BEFORE recorder.start() (critical for iOS Safari non-zero chunks)
@@ -412,7 +425,7 @@ export function startComparisonExport(options: ExportComparisonOptions): ExportC
       recorder.start(250);
 
       await mvVid.play();
-      if (mvVid.currentTime + options.offsetSec >= 0) {
+      if (!initialSync.isBeforeStart) {
         await prVid.play().catch(() => {});
       }
 
@@ -429,14 +442,21 @@ export function startComparisonExport(options: ExportComparisonOptions): ExportC
         const now = performance.now();
         if (now - lastSyncCheck > 200) {
           lastSyncCheck = now;
-          const targetPr = mvVid.currentTime + options.offsetSec;
-          if (targetPr < 0) {
+          const synced = computeSyncedPracticeTime(
+            mvVid.currentTime,
+            options.mvStartSec,
+            options.practiceStartSec,
+            mvRate,
+            prRate,
+            prVid.duration
+          );
+          if (synced.isBeforeStart) {
             if (!prVid.paused) prVid.pause();
             if (prVid.currentTime > 0.05) prVid.currentTime = 0;
-          } else if (Number.isFinite(prVid.duration) && targetPr < prVid.duration - 0.05) {
+          } else if (!synced.isAfterEnd) {
             if (prVid.paused) prVid.play().catch(() => {});
-            if (Math.abs(prVid.currentTime - targetPr) > 0.16) {
-              prVid.currentTime = targetPr;
+            if (Math.abs(prVid.currentTime - synced.targetSec) > 0.16) {
+              prVid.currentTime = synced.targetSec;
             }
           }
         }
@@ -459,7 +479,7 @@ export function startComparisonExport(options: ExportComparisonOptions): ExportC
       const safeTitle = (options.songTitle || 'bobo-dance')
         .replace(/[^\w\u4e00-\u9fff-]+/g, '_')
         .slice(0, 32);
-      const fileName = `${safeTitle}_${rate}x_對比.${ext}`;
+      const fileName = `${safeTitle}_${prRate}x_對比.${ext}`;
 
       return { blob, ext, mimeType: blob.type || mimeType || 'video/mp4', fileName };
     } finally {

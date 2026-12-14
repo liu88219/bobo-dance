@@ -24,6 +24,48 @@ export interface HistorySnapshot {
   state: DanceWorkspaceState;
 }
 
+export function normalizeSongPreset(raw: Partial<SongPreset> & { id?: string }): SongPreset {
+  const base = createDefaultSong(raw.id || `song-${Date.now()}`);
+  const offsetSec = typeof raw.offsetSec === 'number' && Number.isFinite(raw.offsetSec) ? raw.offsetSec : 0;
+  const hasExplicitStarts =
+    typeof raw.mvStartSec === 'number' &&
+    Number.isFinite(raw.mvStartSec) &&
+    typeof raw.practiceStartSec === 'number' &&
+    Number.isFinite(raw.practiceStartSec);
+
+  const mvStartSec = hasExplicitStarts
+    ? Math.max(0, raw.mvStartSec!)
+    : offsetSec < 0
+      ? Math.round(Math.abs(offsetSec) * 100) / 100
+      : 0;
+  const practiceStartSec = hasExplicitStarts
+    ? Math.max(0, raw.practiceStartSec!)
+    : offsetSec > 0
+      ? Math.round(offsetSec * 100) / 100
+      : 0;
+
+  const legacySpeed = typeof raw.speed === 'number' && raw.speed > 0 ? raw.speed : 1;
+  const mvSpeed = typeof raw.mvSpeed === 'number' && raw.mvSpeed > 0 ? raw.mvSpeed : legacySpeed;
+  const practiceSpeed =
+    typeof raw.practiceSpeed === 'number' && raw.practiceSpeed > 0
+      ? raw.practiceSpeed
+      : legacySpeed;
+
+  return {
+    ...base,
+    ...raw,
+    id: raw.id || base.id,
+    mvStartSec,
+    practiceStartSec,
+    offsetSec: Math.round((practiceStartSec - mvStartSec) * 100) / 100,
+    speed: practiceSpeed,
+    mvSpeed,
+    practiceSpeed,
+    syncSpeeds: typeof raw.syncSpeeds === 'boolean' ? raw.syncSpeeds : true,
+    notes: Array.isArray(raw.notes) ? raw.notes : [],
+  };
+}
+
 export function createDefaultSong(id = 'song-default-1'): SongPreset {
   return {
     id,
@@ -31,8 +73,13 @@ export function createDefaultSong(id = 'song-default-1'): SongPreset {
     sourceMode: 'local',
     youtubeUrl: '',
     youtubeId: '',
+    mvStartSec: 0,
+    practiceStartSec: 0,
     offsetSec: 0,
     speed: 1,
+    mvSpeed: 1,
+    practiceSpeed: 1,
+    syncSpeeds: true,
     loopA: null,
     loopB: null,
     loopEnabled: false,
@@ -160,7 +207,10 @@ export function loadLocalWorkspaceSync(): DanceWorkspaceState {
     if (!raw) return createDefaultWorkspace();
     const parsed = JSON.parse(raw) as DanceWorkspaceState;
     if (parsed && Array.isArray(parsed.songs) && parsed.songs.length > 0) {
-      return parsed;
+      return {
+        ...parsed,
+        songs: parsed.songs.map((s) => normalizeSongPreset(s)),
+      };
     }
   } catch {
     // ignore
@@ -232,7 +282,8 @@ export function mergeWorkspaces(
   }
 
   const map = new Map<string, SongPreset>();
-  for (const s of [...local.songs, ...remote.songs]) {
+  for (const rawSong of [...local.songs, ...remote.songs]) {
+    const s = normalizeSongPreset(rawSong);
     const delTs = deleted[s.id] || 0;
     if (delTs > (s.updatedAt || 0)) continue;
     const prev = map.get(s.id);
@@ -533,8 +584,13 @@ export async function createSongShareLink(song: SongPreset): Promise<{
     sourceMode: song.youtubeId ? 'youtube' : song.sourceMode,
     youtubeUrl: song.youtubeUrl,
     youtubeId: song.youtubeId,
+    mvStartSec: song.mvStartSec,
+    practiceStartSec: song.practiceStartSec,
     offsetSec: song.offsetSec,
-    speed: song.speed,
+    speed: song.practiceSpeed,
+    mvSpeed: song.mvSpeed,
+    practiceSpeed: song.practiceSpeed,
+    syncSpeeds: song.syncSpeeds,
     loopA: song.loopA,
     loopB: song.loopB,
     loopEnabled: song.loopEnabled,

@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  clampSpeed,
   computeOffsetFromAnchors,
   computePracticeTime,
+  computeSyncedPracticeTime,
   extractYouTubeId,
   formatTimecode,
   resolveEffectiveRate,
@@ -26,6 +28,9 @@ describe('youtube & sync math helpers', () => {
     expect(resolveEffectiveRate(0.75, 'youtube')).toBe(0.75);
     expect(resolveEffectiveRate(0.8, 'youtube')).toBe(0.75);
     expect(resolveEffectiveRate(0.9, 'youtube')).toBe(1);
+    expect(clampSpeed(0.1)).toBe(0.25);
+    expect(clampSpeed(1.8)).toBe(1.5);
+    expect(clampSpeed(0.85)).toBe(0.85);
   });
 
   it('computes anchor offset and clamped practice timestamps cleanly', () => {
@@ -49,6 +54,22 @@ describe('youtube & sync math helpers', () => {
       isBeforeStart: false,
       isAfterEnd: true,
     });
+  });
+
+  it('syncs independent MV start, Practice start, and independent speeds accurately', () => {
+    // MV starts at 12.0s at 1.0x; Practice starts at 4.0s at 0.85x
+    // After 10s of MV playback (mvTime = 22.0s), wall time elapsed = 10s -> practice should be at 4.0 + 10 * 0.85 = 12.5s
+    const res = computeSyncedPracticeTime(22.0, 12.0, 4.0, 1.0, 0.85, 60);
+    expect(res.targetSec).toBeCloseTo(12.5, 4);
+    expect(res.isBeforeStart).toBe(false);
+
+    // At exact MV start (12.0s), practice is at exact Practice start (4.0s)
+    const atStart = computeSyncedPracticeTime(12.0, 12.0, 4.0, 1.0, 0.85, 60);
+    expect(atStart.targetSec).toBeCloseTo(4.0, 4);
+
+    // MV at 0.75x, Practice at 1.15x: 7.5s of MV elapsed => 10s wall time => practice advances 11.5s
+    const fastPr = computeSyncedPracticeTime(17.5, 10.0, 2.0, 0.75, 1.15, 60);
+    expect(fastPr.targetSec).toBeCloseTo(13.5, 4);
   });
 
   it('formats timecodes cleanly', () => {
