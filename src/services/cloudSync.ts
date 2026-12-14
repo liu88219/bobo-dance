@@ -66,7 +66,17 @@ export function normalizeSongPreset(raw: Partial<SongPreset> & { id?: string }):
     ...raw,
     id: raw.id || base.id,
     mvStartSec,
+    mvEndSec:
+      typeof raw.mvEndSec === 'number' && Number.isFinite(raw.mvEndSec) && raw.mvEndSec > mvStartSec
+        ? Math.round(raw.mvEndSec * 100) / 100
+        : null,
     practiceStartSec,
+    practiceEndSec:
+      typeof raw.practiceEndSec === 'number' &&
+      Number.isFinite(raw.practiceEndSec) &&
+      raw.practiceEndSec > practiceStartSec
+        ? Math.round(raw.practiceEndSec * 100) / 100
+        : null,
     offsetSec: Math.round((practiceStartSec - mvStartSec) * 100) / 100,
     speed: practiceSpeed,
     mvSpeed,
@@ -87,7 +97,9 @@ export function createDefaultSong(id = 'song-default-1'): SongPreset {
     youtubeUrl: '',
     youtubeId: '',
     mvStartSec: 0,
+    mvEndSec: null,
     practiceStartSec: 0,
+    practiceEndSec: null,
     offsetSec: 0,
     speed: 1,
     mvSpeed: 1,
@@ -601,7 +613,9 @@ export async function createSongShareLink(song: SongPreset): Promise<{
     youtubeUrl: song.youtubeUrl,
     youtubeId: song.youtubeId,
     mvStartSec: song.mvStartSec,
+    mvEndSec: song.mvEndSec,
     practiceStartSec: song.practiceStartSec,
+    practiceEndSec: song.practiceEndSec,
     offsetSec: song.offsetSec,
     speed: song.practiceSpeed,
     mvSpeed: song.mvSpeed,

@@ -1,5 +1,5 @@
 import { AudioMode, DEFAULT_CROP, FitMode, LayoutMode, VideoCrop } from '../types/dance';
-import { computeSyncedPracticeTime } from '../utils/youtube';
+import { computeSmoothSyncAction, computeSyncedPracticeTime, formatSpeedLabel } from '../utils/youtube';
 
 export interface ExportComparisonOptions {
   mvUrl: string;
@@ -343,7 +343,9 @@ export function startComparisonExport(options: ExportComparisonOptions): ExportC
       mvVid.playbackRate = mvRate;
       prVid.playbackRate = prRate;
       const speedBadgeText =
-        Math.abs(mvRate - prRate) < 0.005 ? `${mvRate}x` : `MV ${mvRate}x / 練習 ${prRate}x`;
+        Math.abs(mvRate - prRate) < 0.005
+          ? formatSpeedLabel(mvRate)
+          : `MV ${formatSpeedLabel(mvRate)} / 練習 ${formatSpeedLabel(prRate)}`;
 
       const footerH = 44;
       const gap = 8;
@@ -473,6 +475,7 @@ export function startComparisonExport(options: ExportComparisonOptions): ExportC
       }
 
       let lastSyncCheck = performance.now();
+      let lastHardSeekTs = 0;
       const loop = () => {
         if (cancelled) return;
         drawCompositeFrame();
@@ -481,9 +484,9 @@ export function startComparisonExport(options: ExportComparisonOptions): ExportC
         const pct = Math.min(100, Math.round((elapsed / totalMvSpan) * 100));
         options.onProgress?.(pct, elapsed, totalMvSpan);
 
-        // Keep practice video tightly synced during recording
+        // Smooth PLL drift guard during recording (no repetitive hard-seek stuttering!)
         const now = performance.now();
-        if (now - lastSyncCheck > 200) {
+        if (now - lastSyncCheck > 320) {
           lastSyncCheck = now;
           const synced = computeSyncedPracticeTime(
             mvVid.currentTime,
@@ -498,8 +501,13 @@ export function startComparisonExport(options: ExportComparisonOptions): ExportC
             if (prVid.currentTime > 0.05) prVid.currentTime = 0;
           } else if (!synced.isAfterEnd) {
             if (prVid.paused) prVid.play().catch(() => {});
-            if (Math.abs(prVid.currentTime - synced.targetSec) > 0.16) {
+            const decision = computeSmoothSyncAction(prVid.currentTime, synced.targetSec, prRate, false);
+            if (decision.action === 'seek' && now - lastHardSeekTs > 1500) {
+              lastHardSeekTs = now;
               prVid.currentTime = synced.targetSec;
+              prVid.playbackRate = prRate;
+            } else if (Math.abs(prVid.playbackRate - decision.rate) > 0.005) {
+              prVid.playbackRate = decision.rate;
             }
           }
         }
@@ -522,7 +530,7 @@ export function startComparisonExport(options: ExportComparisonOptions): ExportC
       const safeTitle = (options.songTitle || 'bobo-dance')
         .replace(/[^\w\u4e00-\u9fff-]+/g, '_')
         .slice(0, 32);
-      const fileName = `${safeTitle}_${prRate}x_對比.${ext}`;
+      const fileName = `${safeTitle}_${formatSpeedLabel(prRate)}_對比.${ext}`;
 
       return { blob, ext, mimeType: blob.type || mimeType || 'video/mp4', fileName };
     } finally {

@@ -49,10 +49,13 @@ import {
 import {
   clampCrop,
   clampSpeed,
+  computeEffectiveEndMvSec,
   computeNormalizedPracticeRate,
   computeOffsetFromAnchors,
+  computeSmoothSyncAction,
   computeSyncedPracticeTime,
   extractYouTubeId,
+  formatSpeedLabel,
   formatTimecode,
   isIOSDevice,
   loadYouTubeIframeApi,
@@ -161,6 +164,8 @@ export default function App() {
   const [showStageTools, setShowStageTools] = useState<boolean>(false);
   const [cropEditMode, setCropEditMode] = useState<boolean>(false);
   const [cropTarget, setCropTarget] = useState<'top' | 'bottom'>('bottom');
+  const [mvBoundaryTab, setMvBoundaryTab] = useState<'start' | 'end'>('start');
+  const [prBoundaryTab, setPrBoundaryTab] = useState<'start' | 'end'>('start');
 
   // ---------- Cloud Sync State ----------
   const savedVault = useMemo(() => getSavedVaultInfo(), []);
@@ -185,10 +190,30 @@ export default function App() {
     return resolveEffectiveRate(activeSong.mvSpeed, activeSong.sourceMode, ytAvailableRates);
   }, [activeSong.mvSpeed, activeSong.sourceMode, ytAvailableRates]);
 
-  // Practice video speed is ALWAYS 100% freely adjustable (0.25x ~ 1.50x)!
+  // Practice video speed is ALWAYS 100% freely adjustable (0.25x ~ 2.0x) with 4-decimal precision!
   const effectivePracticeSpeed = useMemo(() => {
-    return clampSpeed(activeSong.practiceSpeed);
+    return clampSpeed(activeSong.practiceSpeed, 4);
   }, [activeSong.practiceSpeed]);
+
+  // Unified effective clip end time (considering MV end, Practice end, and legacy loopB)
+  const effectiveEndMvSec = useMemo(() => {
+    return computeEffectiveEndMvSec(
+      activeSong.mvStartSec,
+      activeSong.mvEndSec ?? activeSong.loopB,
+      activeSong.practiceStartSec,
+      activeSong.practiceEndSec,
+      effectiveMvSpeed,
+      effectivePracticeSpeed
+    );
+  }, [
+    activeSong.mvStartSec,
+    activeSong.mvEndSec,
+    activeSong.loopB,
+    activeSong.practiceStartSec,
+    activeSong.practiceEndSec,
+    effectiveMvSpeed,
+    effectivePracticeSpeed,
+  ]);
 
   const showToast = useCallback((text: string) => {
     setBannerToast(text);
@@ -309,7 +334,9 @@ export default function App() {
           youtubeUrl: shared.youtubeUrl || '',
           youtubeId: shared.youtubeId || '',
           mvStartSec: shared.mvStartSec,
+          mvEndSec: shared.mvEndSec,
           practiceStartSec: shared.practiceStartSec,
+          practiceEndSec: shared.practiceEndSec,
           offsetSec: shared.offsetSec || 0,
           speed: shared.speed || 1,
           mvSpeed: shared.mvSpeed,
@@ -415,6 +442,13 @@ export default function App() {
       }
       if (practiceRef.current) {
         practiceRef.current.muted = prMuted;
+        // On iPhone Safari, disabling pitch-shift DSP when muted significantly reduces speed-change stutter!
+        const pEl = practiceRef.current as HTMLVideoElement & {
+          preservesPitch?: boolean;
+          webkitPreservesPitch?: boolean;
+        };
+        if ('preservesPitch' in pEl) pEl.preservesPitch = !prMuted;
+        if ('webkitPreservesPitch' in pEl) pEl.webkitPreservesPitch = !prMuted;
       }
     },
     [ytReady]
@@ -667,10 +701,12 @@ export default function App() {
     };
   }, [activeSong.sourceMode, activeSong.youtubeId]);
 
-  // ---------- Unified RAF Sync & Drift Guard Loop ----------
+  // ---------- Unified Anti-Stutter RAF Sync & Smooth PLL Drift Guard ----------
   useEffect(() => {
     let rafId = 0;
+    let lastUiUpdate = 0;
     let lastDriftCheck = performance.now();
+    let lastHardSeekTs = 0;
 
     const tick = (now: number) => {
       const s = activeSongRef.current;
@@ -687,30 +723,67 @@ export default function App() {
         curMv = localMvRef.current.currentTime || 0;
       }
 
-      setMvTime(curMv);
-
-      // Handle A-B Loop
-      if (
-        isPlaying &&
-        s.loopEnabled &&
-        s.loopA !== null &&
-        s.loopB !== null &&
-        s.loopB > s.loopA + 0.3 &&
-        curMv >= s.loopB
-      ) {
-        if (s.sourceMode === 'youtube' && ytPlayerRef.current) {
-          ytPlayerRef.current.seekTo(s.loopA, true);
-        } else if (localMvRef.current) {
-          localMvRef.current.currentTime = s.loopA;
+      // Throttle React state updates to ~10Hz (110ms) instead of 60fps so iPhone video decoder stays glass-smooth!
+      if (now - lastUiUpdate >= 110) {
+        lastUiUpdate = now;
+        setMvTime(curMv);
+        if (pr && practiceUrl) {
+          setPracticeTime(pr.currentTime || 0);
         }
-        syncPracticeToMvTime(s.loopA, true);
       }
 
-      // Drift guard every 260ms while playing
-      if (isPlaying && pr && practiceUrl && now - lastDriftCheck > 260) {
+      // Enforce Clip End Time (MV end OR Practice end -> Loop or Stop cleanly!)
+      const actualMvRateForEnd =
+        s.sourceMode === 'youtube' && ytPlayerRef.current
+          ? ytPlayerRef.current.getPlaybackRate?.() || effMvSpeedRef.current
+          : effMvSpeedRef.current;
+      const targetPrRateForEnd = effPrSpeedRef.current;
+      const clipEndMv = computeEffectiveEndMvSec(
+        s.mvStartSec,
+        s.mvEndSec ?? s.loopB,
+        s.practiceStartSec,
+        s.practiceEndSec,
+        actualMvRateForEnd,
+        targetPrRateForEnd
+      );
+      const hitPrEnd =
+        Boolean(pr && practiceUrl && s.practiceEndSec !== null && pr.currentTime >= s.practiceEndSec - 0.04);
+      const hitMvEnd = clipEndMv !== null && curMv >= clipEndMv - 0.04;
+
+      if (isPlaying && (hitMvEnd || hitPrEnd)) {
+        if (s.loopEnabled) {
+          const loopStartMv = s.mvStartSec > 0 ? s.mvStartSec : s.loopA ?? 0;
+          if (s.sourceMode === 'youtube' && ytPlayerRef.current) {
+            ytPlayerRef.current.seekTo(loopStartMv, true);
+          } else if (localMvRef.current) {
+            localMvRef.current.currentTime = loopStartMv;
+          }
+          syncPracticeToMvTime(loopStartMv, true);
+          lastHardSeekTs = now;
+        } else {
+          // Stop both cleanly right at the user-defined clip end!
+          setIsPlaying(false);
+          if (s.sourceMode === 'youtube' && ytPlayerRef.current) {
+            try {
+              ytPlayerRef.current.pauseVideo();
+            } catch {
+              // ignore
+            }
+          }
+          localMvRef.current?.pause();
+          pr?.pause();
+          setMvTime(curMv);
+          if (pr) setPracticeTime(pr.currentTime || 0);
+          return;
+        }
+      }
+
+      // Smooth PLL drift guard every 360ms (micro-rate nudge instead of hard-seeking -> ZERO stutter on iPhone!)
+      if (isPlaying && pr && practiceUrl && now - lastDriftCheck > 360) {
         lastDriftCheck = now;
+        const isYt = s.sourceMode === 'youtube';
         const actualMvRate =
-          s.sourceMode === 'youtube' && ytPlayerRef.current
+          isYt && ytPlayerRef.current
             ? ytPlayerRef.current.getPlaybackRate?.() || effMvSpeedRef.current
             : effMvSpeedRef.current;
         const targetPrRate = effPrSpeedRef.current;
@@ -728,27 +801,30 @@ export default function App() {
           setWaitingGapSec(synced.waitWallSec);
           if (!pr.paused) pr.pause();
           if (pr.currentTime > 0.05) pr.currentTime = 0;
-          setPracticeTime(0);
         } else if (synced.isAfterEnd) {
           setWaitingGapSec(0);
           if (!pr.paused) pr.pause();
-          setPracticeTime(pr.duration || synced.targetSec);
         } else {
           setWaitingGapSec(0);
-          if (Math.abs(pr.playbackRate - targetPrRate) > 0.01) {
-            pr.playbackRate = targetPrRate;
-          }
-          const threshold = s.sourceMode === 'youtube' ? 0.24 : 0.16;
-          if (Math.abs(pr.currentTime - synced.targetSec) > threshold) {
-            pr.currentTime = synced.targetSec;
-          }
           if (pr.paused) {
+            pr.playbackRate = targetPrRate;
             pr.play().catch(() => {});
+          } else {
+            const decision = computeSmoothSyncAction(
+              pr.currentTime,
+              synced.targetSec,
+              targetPrRate,
+              isYt
+            );
+            if (decision.action === 'seek' && now - lastHardSeekTs > 1500) {
+              lastHardSeekTs = now;
+              pr.currentTime = synced.targetSec;
+              pr.playbackRate = targetPrRate;
+            } else if (Math.abs(pr.playbackRate - decision.rate) > 0.005) {
+              pr.playbackRate = decision.rate;
+            }
           }
-          setPracticeTime(pr.currentTime);
         }
-      } else if (pr && practiceUrl) {
-        setPracticeTime(pr.currentTime || 0);
       }
 
       if (isPlaying) {
@@ -986,8 +1062,85 @@ export default function App() {
     const cur = Math.round((practiceRef.current?.currentTime ?? practiceTime) * 100) / 100;
     updateActiveSong({ practiceStartSec: cur });
     setPracticeTime(cur);
-    showToast(`📍 已設下方我的起點為 ${formatTimecode(cur)}`);
+    showToast(`📍 已設下方我的開始時間為 ${formatTimecode(cur)}`);
   }, [practiceTime, updateActiveSong, showToast]);
+
+  const handleAdjustMvEnd = useCallback(
+    (newMvEnd: number | null) => {
+      if (isPlaying) pauseAll();
+      if (newMvEnd === null) {
+        updateActiveSong({ mvEndSec: null, loopB: null });
+        showToast('已清除 MV 結束時間（將播到結尾）');
+        return;
+      }
+      const maxMv = mvDuration > 0 ? mvDuration : 600;
+      const minEnd = activeSong.mvStartSec + 0.5;
+      const clamped = Math.max(minEnd, Math.min(maxMv, Math.round(newMvEnd * 100) / 100));
+      setMvTime(clamped);
+      if (activeSong.sourceMode === 'youtube' && ytPlayerRef.current && ytReady) {
+        ytPlayerRef.current.seekTo(clamped, true);
+      } else if (localMvRef.current) {
+        localMvRef.current.currentTime = clamped;
+      }
+      updateActiveSong({ mvEndSec: clamped, loopB: clamped });
+    },
+    [
+      isPlaying,
+      pauseAll,
+      mvDuration,
+      activeSong.mvStartSec,
+      activeSong.sourceMode,
+      ytReady,
+      updateActiveSong,
+      showToast,
+    ]
+  );
+
+  const handleAdjustPracticeEnd = useCallback(
+    (newPrEnd: number | null) => {
+      if (isPlaying) pauseAll();
+      if (newPrEnd === null) {
+        updateActiveSong({ practiceEndSec: null });
+        showToast('已清除我的影片結束時間（將播到結尾）');
+        return;
+      }
+      const maxPr = practiceDuration > 0 ? practiceDuration : 600;
+      const minEnd = activeSong.practiceStartSec + 0.5;
+      const clamped = Math.max(minEnd, Math.min(maxPr, Math.round(newPrEnd * 100) / 100));
+      setPracticeTime(clamped);
+      if (practiceRef.current) {
+        try {
+          practiceRef.current.currentTime = clamped;
+        } catch {
+          // ignore
+        }
+      }
+      updateActiveSong({ practiceEndSec: clamped });
+    },
+    [isPlaying, pauseAll, practiceDuration, activeSong.practiceStartSec, updateActiveSong, showToast]
+  );
+
+  const handleUseCurrentMvAsEnd = useCallback(() => {
+    const cur = Math.round(getMasterTime() * 100) / 100;
+    if (cur <= activeSong.mvStartSec + 0.3) {
+      showToast('結束時間必須晚於開始時間喔！');
+      return;
+    }
+    updateActiveSong({ mvEndSec: cur, loopB: cur });
+    setMvTime(cur);
+    showToast(`🏁 已設上方 MV 結束時間為 ${formatTimecode(cur)}`);
+  }, [getMasterTime, activeSong.mvStartSec, updateActiveSong, showToast]);
+
+  const handleUseCurrentPracticeAsEnd = useCallback(() => {
+    const cur = Math.round((practiceRef.current?.currentTime ?? practiceTime) * 100) / 100;
+    if (cur <= activeSong.practiceStartSec + 0.3) {
+      showToast('結束時間必須晚於開始時間喔！');
+      return;
+    }
+    updateActiveSong({ practiceEndSec: cur });
+    setPracticeTime(cur);
+    showToast(`🏁 已設下方我的結束時間為 ${formatTimecode(cur)}`);
+  }, [practiceTime, activeSong.practiceStartSec, updateActiveSong, showToast]);
 
   // ---------- Speed Controls (Recorded-Speed Auto-Normalizer + Always-Unlocked Manual Control!) ----------
   const handleSelectRecordedSpeed = useCallback(
@@ -1000,10 +1153,10 @@ export default function App() {
       });
       if (recordedRate < 1) {
         showToast(
-          `✨ 原本 ${recordedRate}x 拍的影片 ➜ 已自動調為 ${normalizedPrSpeed}x，直接跟 MV (${effectiveMvSpeed}x) 完美合拍！`
+          `✨ 原本 ${recordedRate}x 拍的影片 ➜ 已自動調為 ${formatSpeedLabel(normalizedPrSpeed)}，直接跟 MV (${formatSpeedLabel(effectiveMvSpeed)}) 完美合拍！`
         );
       } else {
-        showToast(`✓ 已設回原速拍攝（1x），我的影片速度同步為 ${normalizedPrSpeed}x`);
+        showToast(`✓ 已設回原速拍攝（1x），我的影片速度同步為 ${formatSpeedLabel(normalizedPrSpeed)}`);
       }
     },
     [effectiveMvSpeed, updateActiveSong, showToast]
@@ -1431,11 +1584,23 @@ export default function App() {
               {activeSong.sourceMode === 'local' ? (
                 localMvUrl ? (
                   <div
-                    className="w-full h-full flex items-center justify-center will-change-transform"
-                    style={{
-                      transform: `translate(${activeSong.topCrop.panX}%, ${activeSong.topCrop.panY}%) scale(${activeSong.topCrop.zoom})`,
-                      transformOrigin: 'center center',
-                    }}
+                    className={`w-full h-full flex items-center justify-center ${
+                      activeSong.topCrop.zoom > 1 ||
+                      activeSong.topCrop.panX !== 0 ||
+                      activeSong.topCrop.panY !== 0
+                        ? 'will-change-transform'
+                        : ''
+                    }`}
+                    style={
+                      activeSong.topCrop.zoom > 1 ||
+                      activeSong.topCrop.panX !== 0 ||
+                      activeSong.topCrop.panY !== 0
+                        ? {
+                            transform: `translate(${activeSong.topCrop.panX}%, ${activeSong.topCrop.panY}%) scale(${activeSong.topCrop.zoom})`,
+                            transformOrigin: 'center center',
+                          }
+                        : undefined
+                    }
                   >
                     <video
                       ref={localMvRef}
@@ -1493,11 +1658,23 @@ export default function App() {
                 </div>
               ) : activeSong.youtubeId ? (
                 <div
-                  className="w-full h-full will-change-transform"
-                  style={{
-                    transform: `translate(${activeSong.topCrop.panX}%, ${activeSong.topCrop.panY}%) scale(${activeSong.topCrop.zoom})`,
-                    transformOrigin: 'center center',
-                  }}
+                  className={`w-full h-full ${
+                    activeSong.topCrop.zoom > 1 ||
+                    activeSong.topCrop.panX !== 0 ||
+                    activeSong.topCrop.panY !== 0
+                      ? 'will-change-transform'
+                      : ''
+                  }`}
+                  style={
+                    activeSong.topCrop.zoom > 1 ||
+                    activeSong.topCrop.panX !== 0 ||
+                    activeSong.topCrop.panY !== 0
+                      ? {
+                          transform: `translate(${activeSong.topCrop.panX}%, ${activeSong.topCrop.panY}%) scale(${activeSong.topCrop.zoom})`,
+                          transformOrigin: 'center center',
+                        }
+                      : undefined
+                  }
                 >
                   <div
                     ref={ytHostRef}
@@ -1545,7 +1722,7 @@ export default function App() {
             >
               <div className="absolute top-2 left-2 z-20 flex items-center gap-1.5 pointer-events-none">
                 <span className="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-caramel/95 text-[#FFFDF9] shadow-sm">
-                  我的練習 · {effectivePracticeSpeed}x
+                  我的練習 · {formatSpeedLabel(effectivePracticeSpeed)}
                 </span>
                 <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold bg-ink/75 text-card">
                   {formatTimecode(practiceTime)}
@@ -1583,11 +1760,23 @@ export default function App() {
 
               {practiceUrl ? (
                 <div
-                  className="w-full h-full flex items-center justify-center will-change-transform"
-                  style={{
-                    transform: `translate(${activeSong.bottomCrop.panX}%, ${activeSong.bottomCrop.panY}%) scale(${activeSong.bottomCrop.zoom})`,
-                    transformOrigin: 'center center',
-                  }}
+                  className={`w-full h-full flex items-center justify-center ${
+                    activeSong.bottomCrop.zoom > 1 ||
+                    activeSong.bottomCrop.panX !== 0 ||
+                    activeSong.bottomCrop.panY !== 0
+                      ? 'will-change-transform'
+                      : ''
+                  }`}
+                  style={
+                    activeSong.bottomCrop.zoom > 1 ||
+                    activeSong.bottomCrop.panX !== 0 ||
+                    activeSong.bottomCrop.panY !== 0
+                      ? {
+                          transform: `translate(${activeSong.bottomCrop.panX}%, ${activeSong.bottomCrop.panY}%) scale(${activeSong.bottomCrop.zoom})`,
+                          transformOrigin: 'center center',
+                        }
+                      : undefined
+                  }
                 >
                   <video
                     ref={practiceRef}
@@ -1913,14 +2102,12 @@ export default function App() {
                 />
                 <div className="flex items-center justify-between text-[11px] font-mono text-oatgray">
                   <span>同步進度 {formatTimecode(mvTime, false)}</span>
-                  {activeSong.loopEnabled &&
-                    activeSong.loopA !== null &&
-                    activeSong.loopB !== null && (
-                      <span className="text-caramel font-bold">
-                        🔁 {formatTimecode(activeSong.loopA, false)} ~{' '}
-                        {formatTimecode(activeSong.loopB, false)}
-                      </span>
-                    )}
+                  {effectiveEndMvSec !== null && (
+                    <span className="text-caramel font-bold">
+                      {activeSong.loopEnabled ? '🔁' : '✂️'} {formatTimecode(activeSong.mvStartSec, false)} ~{' '}
+                      {formatTimecode(effectiveEndMvSec, false)}
+                    </span>
+                  )}
                   <span>{formatTimecode(mvDuration || practiceDuration, false)}</span>
                 </div>
               </div>
@@ -1969,105 +2156,276 @@ export default function App() {
               </div>
             </div>
 
-            {/* 2. PROMINENT INDEPENDENT START-POINT PANEL (Top MV & Bottom Practice completely separate!) */}
+            {/* 2. PROMINENT INDEPENDENT START & END TIME PANEL (Top MV & Bottom Practice!) */}
             <div className="cream-card-soft px-3.5 py-2.5 space-y-2.5">
-              <button
-                onClick={() => setShowStartPanel((v) => !v)}
-                className="w-full flex items-center justify-between text-left"
-              >
-                <span className="text-xs font-extrabold text-ink">
-                  🎯 設定兩支影片各自從哪裡開始
-                </span>
-                <span className="text-[11px] font-bold text-oatgray flex items-center gap-1">
-                  {showStartPanel ? '收合' : '展開微調'}
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  onClick={() => setShowStartPanel((v) => !v)}
+                  className="flex items-center gap-1 text-left"
+                >
+                  <span className="text-xs font-extrabold text-ink">
+                    ✂️ 設定各自開始 ＆ 結束時間
+                  </span>
                   {showStartPanel ? (
-                    <ChevronUp className="w-3.5 h-3.5" />
+                    <ChevronUp className="w-3.5 h-3.5 text-oatgray" />
                   ) : (
-                    <ChevronDown className="w-3.5 h-3.5" />
+                    <ChevronDown className="w-3.5 h-3.5 text-oatgray" />
                   )}
-                </span>
-              </button>
+                </button>
+                <button
+                  onClick={() => updateActiveSong({ loopEnabled: !activeSong.loopEnabled })}
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold flex items-center gap-1 border transition shrink-0 ${
+                    activeSong.loopEnabled
+                      ? 'bg-butter border-[#DFB64E] text-ink'
+                      : 'bg-card2 border-line text-cocoa'
+                  }`}
+                  title="播到結束時間時自動循環重播，或自動停止"
+                >
+                  <Repeat className="w-3 h-3" />
+                  {activeSong.loopEnabled ? '到結束循環' : '到結束停止'}
+                </button>
+              </div>
 
               {showStartPanel && (
                 <div className="space-y-2.5">
-                  {/* Top MV Independent Start Control */}
-                  <div className="p-2.5 rounded-2xl bg-[#FDF6E3] border border-[#EBD494] space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-extrabold text-ink">
-                        🎵 上方 MV 起點：
-                        <span className="font-mono text-[#9A6B16] ml-1">
-                          {formatTimecode(activeSong.mvStartSec)}
-                        </span>
-                      </span>
+                  {/* Top MV Independent Start / End Control */}
+                  <div className="p-2.5 rounded-2xl bg-[#FDF6E3] border border-[#EBD494] space-y-2">
+                    <div className="grid grid-cols-2 gap-1 p-0.5 rounded-xl bg-[#F3E6BE] text-[11px] font-extrabold">
                       <button
-                        onClick={handleUseCurrentMvAsStart}
-                        className="px-2 py-1 rounded-xl bg-butter text-ink text-[11px] font-extrabold flex items-center gap-1 shrink-0"
-                        title="把上方 MV 目前停住的畫面設為起點"
+                        onClick={() => setMvBoundaryTab('start')}
+                        className={`py-1 rounded-lg transition ${
+                          mvBoundaryTab === 'start' ? 'bg-card text-ink shadow-sm' : 'text-cocoa'
+                        }`}
                       >
-                        <Pin className="w-3 h-3" />
-                        設目前畫面
+                        📍 MV 開始 {formatTimecode(activeSong.mvStartSec, false)}
+                      </button>
+                      <button
+                        onClick={() => setMvBoundaryTab('end')}
+                        className={`py-1 rounded-lg transition ${
+                          mvBoundaryTab === 'end' ? 'bg-card text-ink shadow-sm' : 'text-cocoa'
+                        }`}
+                      >
+                        🏁 MV 結束{' '}
+                        {activeSong.mvEndSec !== null
+                          ? formatTimecode(activeSong.mvEndSec, false)
+                          : '到結尾'}
                       </button>
                     </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={mvSliderMax}
-                      step={0.05}
-                      value={Math.min(activeSong.mvStartSec, mvSliderMax)}
-                      onChange={(e) => handleAdjustMvStart(Number(e.target.value))}
-                      className="dance-range w-full h-2 cursor-pointer"
-                    />
-                    <div className="grid grid-cols-4 gap-1">
-                      {[-1, -0.1, 0.1, 1].map((d) => (
-                        <button
-                          key={d}
-                          onClick={() => handleAdjustMvStart(activeSong.mvStartSec + d)}
-                          className="py-1.5 rounded-xl bg-card border border-[#E6D6A8] text-xs font-extrabold text-ink active:translate-y-[1px]"
-                        >
-                          {d > 0 ? `+${d}s` : `${d}s`}
-                        </button>
-                      ))}
-                    </div>
+
+                    {mvBoundaryTab === 'start' ? (
+                      <>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-extrabold text-ink font-mono">
+                            開始：{formatTimecode(activeSong.mvStartSec)}
+                          </span>
+                          <button
+                            onClick={handleUseCurrentMvAsStart}
+                            className="px-2 py-1 rounded-xl bg-butter text-ink text-[11px] font-extrabold flex items-center gap-1 shrink-0"
+                          >
+                            <Pin className="w-3 h-3" />
+                            設目前畫面
+                          </button>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={mvSliderMax}
+                          step={0.05}
+                          value={Math.min(activeSong.mvStartSec, mvSliderMax)}
+                          onChange={(e) => handleAdjustMvStart(Number(e.target.value))}
+                          className="dance-range w-full h-2 cursor-pointer"
+                        />
+                        <div className="grid grid-cols-4 gap-1">
+                          {[-1, -0.1, 0.1, 1].map((d) => (
+                            <button
+                              key={d}
+                              onClick={() => handleAdjustMvStart(activeSong.mvStartSec + d)}
+                              className="py-1.5 rounded-xl bg-card border border-[#E6D6A8] text-xs font-extrabold text-ink active:translate-y-[1px]"
+                            >
+                              {d > 0 ? `+${d}s` : `${d}s`}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-extrabold text-ink font-mono">
+                            結束：
+                            {activeSong.mvEndSec !== null
+                              ? formatTimecode(activeSong.mvEndSec)
+                              : '未設（到結尾）'}
+                          </span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {activeSong.mvEndSec !== null && (
+                              <button
+                                onClick={() => handleAdjustMvEnd(null)}
+                                className="px-2 py-1 rounded-xl bg-card border border-[#E6D6A8] text-oatgray text-[11px] font-bold"
+                              >
+                                清除
+                              </button>
+                            )}
+                            <button
+                              onClick={handleUseCurrentMvAsEnd}
+                              className="px-2 py-1 rounded-xl bg-butter text-ink text-[11px] font-extrabold flex items-center gap-1"
+                            >
+                              <Pin className="w-3 h-3" />
+                              設目前畫面
+                            </button>
+                          </div>
+                        </div>
+                        <input
+                          type="range"
+                          min={activeSong.mvStartSec + 0.5}
+                          max={Math.max(activeSong.mvStartSec + 2, mvSliderMax)}
+                          step={0.05}
+                          value={
+                            activeSong.mvEndSec !== null
+                              ? Math.min(activeSong.mvEndSec, Math.max(activeSong.mvStartSec + 2, mvSliderMax))
+                              : Math.max(activeSong.mvStartSec + 2, mvSliderMax)
+                          }
+                          onChange={(e) => handleAdjustMvEnd(Number(e.target.value))}
+                          className="dance-range w-full h-2 cursor-pointer"
+                        />
+                        <div className="grid grid-cols-4 gap-1">
+                          {[-1, -0.1, 0.1, 1].map((d) => (
+                            <button
+                              key={d}
+                              onClick={() =>
+                                handleAdjustMvEnd(
+                                  (activeSong.mvEndSec ?? Math.min(mvSliderMax, activeSong.mvStartSec + 15)) + d
+                                )
+                              }
+                              className="py-1.5 rounded-xl bg-card border border-[#E6D6A8] text-xs font-extrabold text-ink active:translate-y-[1px]"
+                            >
+                              {d > 0 ? `+${d}s` : `${d}s`}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    )}
                   </div>
 
-                  {/* Bottom Practice Video Independent Start Control */}
-                  <div className="p-2.5 rounded-2xl bg-card2 border border-line space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-extrabold text-ink">
-                        💃 下方我的影片起點：
-                        <span className="font-mono text-caramel ml-1">
-                          {formatTimecode(activeSong.practiceStartSec)}
-                        </span>
-                      </span>
+                  {/* Bottom Practice Video Independent Start / End Control */}
+                  <div className="p-2.5 rounded-2xl bg-card2 border border-line space-y-2">
+                    <div className="grid grid-cols-2 gap-1 p-0.5 rounded-xl bg-[#E3DED2] text-[11px] font-extrabold">
                       <button
-                        onClick={handleUseCurrentPracticeAsStart}
-                        className="px-2 py-1 rounded-xl bg-caramel text-[#FFFDF9] text-[11px] font-extrabold flex items-center gap-1 shrink-0"
-                        title="把下方我的練習影片目前停住的畫面設為起點"
+                        onClick={() => setPrBoundaryTab('start')}
+                        className={`py-1 rounded-lg transition ${
+                          prBoundaryTab === 'start' ? 'bg-card text-ink shadow-sm' : 'text-cocoa'
+                        }`}
                       >
-                        <Pin className="w-3 h-3" />
-                        設目前畫面
+                        📍 我的開始 {formatTimecode(activeSong.practiceStartSec, false)}
+                      </button>
+                      <button
+                        onClick={() => setPrBoundaryTab('end')}
+                        className={`py-1 rounded-lg transition ${
+                          prBoundaryTab === 'end' ? 'bg-card text-ink shadow-sm' : 'text-cocoa'
+                        }`}
+                      >
+                        🏁 我的結束{' '}
+                        {activeSong.practiceEndSec !== null
+                          ? formatTimecode(activeSong.practiceEndSec, false)
+                          : '到結尾'}
                       </button>
                     </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={practiceSliderMax}
-                      step={0.02}
-                      value={Math.min(activeSong.practiceStartSec, practiceSliderMax)}
-                      onChange={(e) => handleAdjustPracticeStart(Number(e.target.value))}
-                      className="dance-range w-full h-2 cursor-pointer"
-                    />
-                    <div className="grid grid-cols-4 gap-1">
-                      {[-1, -0.1, 0.1, 1].map((d) => (
-                        <button
-                          key={d}
-                          onClick={() => handleAdjustPracticeStart(activeSong.practiceStartSec + d)}
-                          className="py-1.5 rounded-xl bg-card border border-line text-xs font-extrabold text-ink active:translate-y-[1px]"
-                        >
-                          {d > 0 ? `+${d}s` : `${d}s`}
-                        </button>
-                      ))}
-                    </div>
+
+                    {prBoundaryTab === 'start' ? (
+                      <>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-extrabold text-ink font-mono">
+                            開始：{formatTimecode(activeSong.practiceStartSec)}
+                          </span>
+                          <button
+                            onClick={handleUseCurrentPracticeAsStart}
+                            className="px-2 py-1 rounded-xl bg-caramel text-[#FFFDF9] text-[11px] font-extrabold flex items-center gap-1 shrink-0"
+                          >
+                            <Pin className="w-3 h-3" />
+                            設目前畫面
+                          </button>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={practiceSliderMax}
+                          step={0.02}
+                          value={Math.min(activeSong.practiceStartSec, practiceSliderMax)}
+                          onChange={(e) => handleAdjustPracticeStart(Number(e.target.value))}
+                          className="dance-range w-full h-2 cursor-pointer"
+                        />
+                        <div className="grid grid-cols-4 gap-1">
+                          {[-1, -0.1, 0.1, 1].map((d) => (
+                            <button
+                              key={d}
+                              onClick={() => handleAdjustPracticeStart(activeSong.practiceStartSec + d)}
+                              className="py-1.5 rounded-xl bg-card border border-line text-xs font-extrabold text-ink active:translate-y-[1px]"
+                            >
+                              {d > 0 ? `+${d}s` : `${d}s`}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-extrabold text-ink font-mono">
+                            結束：
+                            {activeSong.practiceEndSec !== null
+                              ? formatTimecode(activeSong.practiceEndSec)
+                              : '未設（到結尾）'}
+                          </span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {activeSong.practiceEndSec !== null && (
+                              <button
+                                onClick={() => handleAdjustPracticeEnd(null)}
+                                className="px-2 py-1 rounded-xl bg-card border border-line text-oatgray text-[11px] font-bold"
+                              >
+                                清除
+                              </button>
+                            )}
+                            <button
+                              onClick={handleUseCurrentPracticeAsEnd}
+                              className="px-2 py-1 rounded-xl bg-caramel text-[#FFFDF9] text-[11px] font-extrabold flex items-center gap-1"
+                            >
+                              <Pin className="w-3 h-3" />
+                              設目前畫面
+                            </button>
+                          </div>
+                        </div>
+                        <input
+                          type="range"
+                          min={activeSong.practiceStartSec + 0.5}
+                          max={Math.max(activeSong.practiceStartSec + 2, practiceSliderMax)}
+                          step={0.02}
+                          value={
+                            activeSong.practiceEndSec !== null
+                              ? Math.min(
+                                  activeSong.practiceEndSec,
+                                  Math.max(activeSong.practiceStartSec + 2, practiceSliderMax)
+                                )
+                              : Math.max(activeSong.practiceStartSec + 2, practiceSliderMax)
+                          }
+                          onChange={(e) => handleAdjustPracticeEnd(Number(e.target.value))}
+                          className="dance-range w-full h-2 cursor-pointer"
+                        />
+                        <div className="grid grid-cols-4 gap-1">
+                          {[-1, -0.1, 0.1, 1].map((d) => (
+                            <button
+                              key={d}
+                              onClick={() =>
+                                handleAdjustPracticeEnd(
+                                  (activeSong.practiceEndSec ??
+                                    Math.min(practiceSliderMax, activeSong.practiceStartSec + 15)) + d
+                                )
+                              }
+                              className="py-1.5 rounded-xl bg-card border border-line text-xs font-extrabold text-ink active:translate-y-[1px]"
+                            >
+                              {d > 0 ? `+${d}s` : `${d}s`}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    )}
                   </div>
                 </div>
               )}
@@ -2148,7 +2506,10 @@ export default function App() {
                   {activeSong.practiceRecordedSpeed < 1 ? (
                     <span>
                       ✨ 原本 <strong className="text-ink">{activeSong.practiceRecordedSpeed}x</strong> 拍 ➜ 自動以{' '}
-                      <strong className="font-mono text-caramel">{effectivePracticeSpeed}x</strong> 播放，直接對齊 MV（{effectiveMvSpeed}x）！
+                      <strong className="font-mono text-caramel">
+                        {formatSpeedLabel(effectivePracticeSpeed)}
+                      </strong>{' '}
+                      播放，直接對齊 MV（{formatSpeedLabel(effectiveMvSpeed)}）！
                     </span>
                   ) : (
                     <span>
@@ -2173,7 +2534,7 @@ export default function App() {
                       <Minus className="w-3.5 h-3.5" />
                     </button>
                     <span className="min-w-[46px] text-center font-mono text-xs font-extrabold text-ink">
-                      {effectivePracticeSpeed.toFixed(2).replace(/0$/, '')}x
+                      {formatSpeedLabel(effectivePracticeSpeed)}
                     </span>
                     <button
                       onClick={() => handleSelectPracticeSpeed(effectivePracticeSpeed + 0.05)}
@@ -2502,7 +2863,9 @@ export default function App() {
         fitMode={activeSong.fitMode}
         splitRatio={activeSong.splitRatio}
         mvStartSec={activeSong.mvStartSec}
+        mvEndSec={activeSong.mvEndSec}
         practiceStartSec={activeSong.practiceStartSec}
+        practiceEndSec={activeSong.practiceEndSec}
         mvSpeed={effectiveMvSpeed}
         practiceSpeed={effectivePracticeSpeed}
         loopA={activeSong.loopA}

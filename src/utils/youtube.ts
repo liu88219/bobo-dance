@@ -161,18 +161,16 @@ export function computePracticeTime(
   };
 }
 
-export function clampSpeed(rate: number): number {
+export function clampSpeed(rate: number, precision = 4): number {
   const clamped = Math.max(0.25, Math.min(2.0, rate));
-  return Math.round(clamped * 100) / 100;
+  const factor = Math.pow(10, precision);
+  return Math.round(clamped * factor) / factor;
 }
 
 /**
  * Given the MV's target playback speed and the original speed at which the practice video
  * was filmed (e.g., 0.8, 0.85, 0.9 in dance class), compute the exact playbackRate for the
- * practice video so it matches the MV tempo cleanly.
- * Example: filmed at 0.8x, MV at 1.0x => 1.0 / 0.8 = 1.25x (normalized to 1x!)
- * Example: filmed at 0.85x, MV at 1.0x => 1.0 / 0.85 = 1.18x!
- * Example: filmed at 0.85x, MV at 0.75x => 0.75 / 0.85 = 0.88x!
+ * practice video (4-decimal precision so long clips have zero rounding drift!).
  */
 export function computeNormalizedPracticeRate(
   mvSpeed: number,
@@ -180,7 +178,73 @@ export function computeNormalizedPracticeRate(
 ): number {
   const safeMv = mvSpeed > 0 ? mvSpeed : 1;
   const safeRec = practiceRecordedSpeed > 0 ? practiceRecordedSpeed : 1;
-  return clampSpeed(safeMv / safeRec);
+  return clampSpeed(safeMv / safeRec, 4);
+}
+
+/**
+ * Smooth PLL sync decision (prevents iOS Safari hardware decoder stuttering!).
+ * - |drift| < deadbandSec: keep pure nominal rate (zero jitter, 60fps smooth)
+ * - deadbandSec <= |drift| < hardSeekSec: gentle ±4% micro-rate nudge (zero frame drops!)
+ * - |drift| >= hardSeekSec: one-shot hard seek (respecting cooldown outside)
+ */
+export function computeSmoothSyncAction(
+  actualPracticeSec: number,
+  expectedPracticeSec: number,
+  nominalRate: number,
+  isYouTubeMaster: boolean
+): { action: 'none' | 'nudge' | 'seek'; rate: number } {
+  const drift = actualPracticeSec - expectedPracticeSec; // positive = practice is ahead
+  const absDrift = Math.abs(drift);
+  const deadband = isYouTubeMaster ? 0.22 : 0.14;
+  const hardSeek = isYouTubeMaster ? 0.85 : 0.65;
+
+  if (absDrift < deadband) {
+    return { action: 'none', rate: nominalRate };
+  }
+  if (absDrift < hardSeek) {
+    const factor = drift > 0 ? 0.96 : 1.04;
+    return { action: 'nudge', rate: clampSpeed(nominalRate * factor, 4) };
+  }
+  return { action: 'seek', rate: nominalRate };
+}
+
+/**
+ * Compute the effective end timestamp (in MV time) considering optional MV end,
+ * optional Practice end, and legacy loopB. Returns whichever valid boundary arrives first.
+ */
+export function computeEffectiveEndMvSec(
+  mvStartSec: number,
+  mvEndSec: number | null,
+  practiceStartSec: number,
+  practiceEndSec: number | null,
+  mvSpeed: number,
+  practiceSpeed: number
+): number | null {
+  const safeMvSpeed = mvSpeed > 0 ? mvSpeed : 1;
+  const safePrSpeed = practiceSpeed > 0 ? practiceSpeed : 1;
+  const candidates: number[] = [];
+
+  if (typeof mvEndSec === 'number' && Number.isFinite(mvEndSec) && mvEndSec > mvStartSec + 0.25) {
+    candidates.push(mvEndSec);
+  }
+  if (
+    typeof practiceEndSec === 'number' &&
+    Number.isFinite(practiceEndSec) &&
+    practiceEndSec > practiceStartSec + 0.25
+  ) {
+    const mappedMvEnd =
+      mvStartSec + ((practiceEndSec - practiceStartSec) * safeMvSpeed) / safePrSpeed;
+    if (mappedMvEnd > mvStartSec + 0.25) {
+      candidates.push(Math.round(mappedMvEnd * 100) / 100);
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  return Math.min(...candidates);
+}
+
+export function formatSpeedLabel(rate: number): string {
+  return `${(Math.round(rate * 100) / 100).toFixed(2).replace(/\.?0+$/, '')}x`;
 }
 
 export function clampCrop(crop: { zoom: number; panX: number; panY: number }): {

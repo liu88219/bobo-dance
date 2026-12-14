@@ -33,7 +33,9 @@ export interface SongPreset {
   youtubeUrl: string;
   youtubeId: string;
   mvStartSec: number;
+  mvEndSec: number | null;
   practiceStartSec: number;
+  practiceEndSec: number | null;
   offsetSec: number;
   speed: number;
   mvSpeed: number;
@@ -76,7 +78,9 @@ export interface SharedSongPayload {
   youtubeUrl: string;
   youtubeId: string;
   mvStartSec?: number;
+  mvEndSec?: number | null;
   practiceStartSec?: number;
+  practiceEndSec?: number | null;
   offsetSec: number;
   speed: number;
   mvSpeed?: number;

@@ -6,7 +6,7 @@ import {
   shareOrDownloadVideo,
   startComparisonExport,
 } from '../services/videoExporter';
-import { formatTimecode } from '../utils/youtube';
+import { computeEffectiveEndMvSec, formatSpeedLabel, formatTimecode } from '../utils/youtube';
 
 interface ExportModalProps {
   open: boolean;
@@ -20,7 +20,9 @@ interface ExportModalProps {
   fitMode: FitMode;
   splitRatio: number;
   mvStartSec: number;
+  mvEndSec: number | null;
   practiceStartSec: number;
+  practiceEndSec: number | null;
   mvSpeed: number;
   practiceSpeed: number;
   loopA: number | null;
@@ -48,7 +50,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   fitMode,
   splitRatio,
   mvStartSec,
+  mvEndSec,
   practiceStartSec,
+  practiceEndSec,
   mvSpeed,
   practiceSpeed,
   loopA,
@@ -63,8 +67,17 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   onEnterCleanMode,
   onSwitchToLocalMode,
 }) => {
-  const hasLoopRange = loopA !== null && loopB !== null && loopB > loopA + 0.5;
-  const [rangeMode, setRangeMode] = useState<'ab' | 'full'>(hasLoopRange ? 'ab' : 'full');
+  const effectiveEndSec = computeEffectiveEndMvSec(
+    mvStartSec,
+    mvEndSec ?? loopB,
+    practiceStartSec,
+    practiceEndSec,
+    mvSpeed,
+    practiceSpeed
+  );
+  const effectiveStartSec = mvStartSec > 0 ? mvStartSec : loopA ?? 0;
+  const hasClipRange = effectiveEndSec !== null && effectiveEndSec > effectiveStartSec + 0.5;
+  const [rangeMode, setRangeMode] = useState<'clip' | 'full'>(hasClipRange ? 'clip' : 'full');
   const [exportAudio, setExportAudio] = useState<AudioMode>(audioMode);
   const [includeGrid, setIncludeGrid] = useState(showGrid);
   const [status, setStatus] = useState<'idle' | 'recording' | 'done' | 'error'>('idle');
@@ -84,7 +97,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   useEffect(() => {
     if (open) {
-      setRangeMode(hasLoopRange ? 'ab' : 'full');
+      setRangeMode(hasClipRange ? 'clip' : 'full');
       setExportAudio(audioMode);
       setIncludeGrid(showGrid);
       setSaveToast('');
@@ -112,12 +125,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     setSaveToast('');
 
     const startMvSec =
-      rangeMode === 'ab' && hasLoopRange && loopA !== null
-        ? loopA
+      rangeMode === 'clip' && hasClipRange
+        ? effectiveStartSec
         : Math.max(0, mvStartSec > 0 ? mvStartSec : currentMvTime);
     const endMvSec =
-      rangeMode === 'ab' && hasLoopRange && loopB !== null
-        ? loopB
+      rangeMode === 'clip' && hasClipRange && effectiveEndSec !== null
+        ? effectiveEndSec
         : mvDuration > 0
           ? mvDuration
           : startMvSec + 30;
@@ -263,13 +276,16 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <div className="flex items-center justify-between">
                 <span className="text-cocoa font-bold">目前對齊設定</span>
                 <span className="font-mono font-extrabold text-ink">
-                  {layout === 'vertical' ? '上下 720×1280' : '左右 1280×720'} · MV {mvSpeed}x / 我的 {practiceSpeed}x
+                  {layout === 'vertical' ? '上下 720×1280' : '左右 1280×720'} · MV{' '}
+                  {formatSpeedLabel(mvSpeed)} / 我的 {formatSpeedLabel(practiceSpeed)}
                 </span>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-cocoa font-bold">各自起點 / 鏡像</span>
+                <span className="text-cocoa font-bold">片段區間 / 鏡像</span>
                 <span className="font-mono font-bold text-cocoa">
-                  MV {formatTimecode(mvStartSec, false)} ↔ 我的 {formatTimecode(practiceStartSec, false)} · {mirrorTop ? 'MV鏡像 ' : ''}
+                  {formatTimecode(effectiveStartSec, false)} ~{' '}
+                  {effectiveEndSec !== null ? formatTimecode(effectiveEndSec, false) : '結尾'} ·{' '}
+                  {mirrorTop ? 'MV鏡像 ' : ''}
                   {mirrorBottom ? '練習鏡像' : !mirrorTop ? '無鏡像' : ''}
                 </span>
               </div>
@@ -281,31 +297,31 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  disabled={!hasLoopRange}
-                  onClick={() => setRangeMode('ab')}
+                  disabled={!hasClipRange}
+                  onClick={() => setRangeMode('clip')}
                   className={`p-2.5 rounded-2xl border text-left text-xs font-bold transition ${
-                    rangeMode === 'ab' && hasLoopRange
+                    rangeMode === 'clip' && hasClipRange
                       ? 'bg-[#FDF6E3] border-butter text-ink'
                       : 'bg-card border-line text-oatgray'
                   } disabled:opacity-45`}
                 >
-                  <div>🔁 A-B 標記段落</div>
+                  <div>✂️ 僅匯出設定片段</div>
                   <div className="font-mono text-[11px] mt-0.5">
-                    {hasLoopRange && loopA !== null && loopB !== null
-                      ? `${formatTimecode(loopA, false)} ~ ${formatTimecode(loopB, false)}`
-                      : '尚未設定 A-B'}
+                    {hasClipRange && effectiveEndSec !== null
+                      ? `${formatTimecode(effectiveStartSec, false)} ~ ${formatTimecode(effectiveEndSec, false)}`
+                      : '尚未設定結束時間'}
                   </div>
                 </button>
                 <button
                   type="button"
                   onClick={() => setRangeMode('full')}
                   className={`p-2.5 rounded-2xl border text-left text-xs font-bold transition ${
-                    rangeMode === 'full' || !hasLoopRange
+                    rangeMode === 'full' || !hasClipRange
                       ? 'bg-[#FDF6E3] border-butter text-ink'
                       : 'bg-card border-line text-oatgray'
                   }`}
                 >
-                  <div>🎬 從設定起點往後</div>
+                  <div>🎬 從起點播到結尾</div>
                   <div className="font-mono text-[11px] mt-0.5">
                     從 MV {formatTimecode(mvStartSec, false)} 開始（隨時可停）
                   </div>
@@ -356,7 +372,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               className="btn-butter w-full py-3 text-sm font-extrabold flex items-center justify-center gap-2"
             >
               <Download className="w-4 h-4" />
-              開始合成並排對比影片（MV {mvSpeed}x / 我的 {practiceSpeed}x）
+              開始合成並排對比影片（MV {formatSpeedLabel(mvSpeed)} / 我的{' '}
+              {formatSpeedLabel(practiceSpeed)}）
             </button>
 
             <button
@@ -376,7 +393,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
             <div className="space-y-1">
               <div className="text-sm font-extrabold text-ink">
-                正在即時合成對比影片（MV {mvSpeed}x / 我的 {practiceSpeed}x）
+                正在即時合成對比影片（MV {formatSpeedLabel(mvSpeed)} / 我的{' '}
+                {formatSpeedLabel(practiceSpeed)}）
               </div>
               <div className="text-xs text-oatgray font-mono">
                 {elapsedSec.toFixed(1)}s / {totalSec.toFixed(1)}s · {progressPct}%
