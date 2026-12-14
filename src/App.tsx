@@ -71,6 +71,13 @@ import { ExportModal } from './components/ExportModal';
 import { ShareSongModal } from './components/ShareSongModal';
 import { CloudSyncModal } from './components/CloudSyncModal';
 import { SongLibraryModal } from './components/SongLibraryModal';
+import {
+  clearAllCachedVideos,
+  deleteCachedVideosForSong,
+  formatBytes,
+  loadCachedVideo,
+  saveCachedVideo,
+} from './services/videoCache';
 
 const FRAME_STEP_SEC = 1 / 30; // ~0.033s single-frame step
 
@@ -97,9 +104,28 @@ export default function App() {
     return normalizeSongPreset(raw);
   }, [workspace]);
 
-  // ---------- Session Media State (local Object URLs — NEVER uploaded!) ----------
+  // ---------- Session Media State (local Object URLs + IndexedDB auto-restore — NEVER uploaded!) ----------
   const [localMvUrl, setLocalMvUrl] = useState<string | null>(null);
   const [practiceUrl, setPracticeUrl] = useState<string | null>(null);
+  const [restoringCache, setRestoringCache] = useState<boolean>(true);
+  const localMvUrlRef = useRef<string | null>(null);
+  const practiceUrlRef = useRef<string | null>(null);
+
+  const replaceLocalMvUrl = useCallback((nextUrl: string | null) => {
+    if (localMvUrlRef.current && localMvUrlRef.current !== nextUrl) {
+      URL.revokeObjectURL(localMvUrlRef.current);
+    }
+    localMvUrlRef.current = nextUrl;
+    setLocalMvUrl(nextUrl);
+  }, []);
+
+  const replacePracticeUrl = useCallback((nextUrl: string | null) => {
+    if (practiceUrlRef.current && practiceUrlRef.current !== nextUrl) {
+      URL.revokeObjectURL(practiceUrlRef.current);
+    }
+    practiceUrlRef.current = nextUrl;
+    setPracticeUrl(nextUrl);
+  }, []);
 
   const [ytInput, setYtInput] = useState<string>(activeSong.youtubeUrl || '');
   const [ytAvailableRates, setYtAvailableRates] = useState<number[]>(YT_DEFAULT_RATES);
@@ -327,17 +353,36 @@ export default function App() {
     };
   }, [vaultKey, syncWithCloudNow]);
 
+  // Auto-restore cached on-device videos on page reload & whenever switching songs!
   useEffect(() => {
-    return () => {
-      if (localMvUrl) URL.revokeObjectURL(localMvUrl);
-    };
-  }, [localMvUrl]);
+    let alive = true;
+    setRestoringCache(true);
 
+    void Promise.all([
+      loadCachedVideo(activeSong.id, 'mv'),
+      loadCachedVideo(activeSong.id, 'practice'),
+    ])
+      .then(([mvRec, prRec]) => {
+        if (!alive) return;
+        replaceLocalMvUrl(mvRec ? URL.createObjectURL(mvRec.blob) : null);
+        replacePracticeUrl(prRec ? URL.createObjectURL(prRec.blob) : null);
+      })
+      .finally(() => {
+        if (alive) setRestoringCache(false);
+      });
+
+    return () => {
+      alive = false;
+    };
+  }, [activeSong.id, replaceLocalMvUrl, replacePracticeUrl]);
+
+  // Revoke any active object URLs cleanly on unmount
   useEffect(() => {
     return () => {
-      if (practiceUrl) URL.revokeObjectURL(practiceUrl);
+      if (localMvUrlRef.current) URL.revokeObjectURL(localMvUrlRef.current);
+      if (practiceUrlRef.current) URL.revokeObjectURL(practiceUrlRef.current);
     };
-  }, [practiceUrl]);
+  }, []);
 
   // ---------- Helper: Read & Apply Audio Modes ----------
   const applyAudioSettings = useCallback(
@@ -975,10 +1020,10 @@ export default function App() {
   const handlePickLocalMv = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (localMvUrl) URL.revokeObjectURL(localMvUrl);
     const url = URL.createObjectURL(file);
-    setLocalMvUrl(url);
+    replaceLocalMvUrl(url);
     setIsPlaying(false);
+    const targetSongId = activeSong.id;
     updateActiveSong({
       sourceMode: 'local',
       localMvFileName: file.name,
@@ -987,28 +1032,51 @@ export default function App() {
           ? file.name.replace(/\.[^.]+$/, '').slice(0, 28)
           : activeSong.title,
     });
+    void saveCachedVideo(targetSongId, 'mv', file).then((res) => {
+      if (res.saved) {
+        showToast(`🧸 已記住這支 MV（${formatBytes(res.sizeBytes)}），重整也會自動保留！`);
+      } else if (res.reason === 'too_large') {
+        showToast(
+          `⚠️ MV 檔案 ${formatBytes(res.sizeBytes)} 超過 160MB 暫存上限，本次可正常播放，但重整需重選`
+        );
+      } else if (res.reason === 'quota_exceeded') {
+        showToast('⚠️ 手機瀏覽器暫存空間不足，本次可正常播放；可至右上角 ☁️ 清除舊暫存影片');
+      }
+    });
     e.target.value = '';
   };
 
   const handlePickPractice = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (practiceUrl) URL.revokeObjectURL(practiceUrl);
     const url = URL.createObjectURL(file);
-    setPracticeUrl(url);
+    replacePracticeUrl(url);
     setIsPlaying(false);
+    const targetSongId = activeSong.id;
 
-    if (
+    const matchedPrev =
       activeSong.practiceFileName &&
       activeSong.practiceFileName === file.name &&
-      (activeSong.mvStartSec > 0 || activeSong.practiceStartSec > 0)
-    ) {
-      showToast(
-        `🧸 已自動套用上次起點（MV ${formatTimecode(activeSong.mvStartSec, false)} ↔ 我的 ${formatTimecode(activeSong.practiceStartSec, false)}）`
-      );
-    } else {
+      (activeSong.mvStartSec > 0 || activeSong.practiceStartSec > 0);
+    if (!matchedPrev) {
       updateActiveSong({ practiceFileName: file.name });
     }
+
+    void saveCachedVideo(targetSongId, 'practice', file).then((res) => {
+      if (res.saved) {
+        showToast(
+          matchedPrev
+            ? `🧸 已記住練舞片（${formatBytes(res.sizeBytes)}）並套用上次起點，重整不會消失！`
+            : `🧸 已記住妳的練舞片（${formatBytes(res.sizeBytes)}），重整也會自動保留！`
+        );
+      } else if (res.reason === 'too_large') {
+        showToast(
+          `⚠️ 影片 ${formatBytes(res.sizeBytes)} 超過 160MB 保護上限，本次可正常播放，但重整需重選`
+        );
+      } else if (res.reason === 'quota_exceeded') {
+        showToast('⚠️ 手機瀏覽器暫存空間不足，本次可正常播放；可至右上角 ☁️ 清除舊暫存影片');
+      }
+    });
     e.target.value = '';
   };
 
@@ -1069,6 +1137,7 @@ export default function App() {
 
   const handleDeleteSong = (songId: string) => {
     const now = Date.now();
+    void deleteCachedVideosForSong(songId);
     commitWorkspace((prev) => {
       const remaining = prev.songs.filter((s) => s.id !== songId);
       const safeSongs = remaining.length > 0 ? remaining : [createDefaultSong()];
@@ -1468,10 +1537,12 @@ export default function App() {
                     <Upload className="w-5 h-5" />
                   </div>
                   <div className="text-xs font-extrabold text-card">
-                    從 iPhone 相簿挑選我的練舞影片
+                    {restoringCache
+                      ? '正在載入上次保留的練舞影片...'
+                      : '從 iPhone 相簿挑選我的練舞影片'}
                   </div>
                   <div className="text-[11px] text-[#A69B8D]">
-                    僅在手機本機播放，絕不上傳雲端
+                    自動保留在手機本機（重整不消失），絕不上傳雲端
                   </div>
                 </button>
               )}
@@ -2228,6 +2299,13 @@ export default function App() {
           };
           commitWorkspace(() => restored);
           showToast(`🛟 已從「${label}」成功還原 ${ws.songs.length} 首曲目！`);
+        }}
+        onClearVideoCache={async () => {
+          pauseAll();
+          await clearAllCachedVideos();
+          replaceLocalMvUrl(null);
+          replacePracticeUrl(null);
+          showToast('🧹 已清除手機本機暫存影片並釋放空間（歌單與筆記皆完整保留）');
         }}
       />
 

@@ -5,8 +5,10 @@ import {
   Download,
   Eye,
   EyeOff,
+  HardDrive,
   History,
   RefreshCw,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -19,6 +21,11 @@ import {
   loadHistorySnapshots,
   parseWorkspaceBackupJson,
 } from '../services/cloudSync';
+import {
+  CachedVideoSummary,
+  formatBytes,
+  getCachedVideoSummary,
+} from '../services/videoCache';
 
 interface CloudSyncModalProps {
   open: boolean;
@@ -30,6 +37,7 @@ interface CloudSyncModalProps {
   onVaultUnbound: () => void;
   onManualSyncNow: () => Promise<void>;
   onRestoreWorkspace: (ws: DanceWorkspaceState, label: string) => void;
+  onClearVideoCache: () => Promise<void>;
 }
 
 export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
@@ -42,18 +50,25 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
   onVaultUnbound,
   onManualSyncNow,
   onRestoreWorkspace,
+  onClearVideoCache,
 }) => {
   const [passcode, setPasscode] = useState('');
   const [showPass, setShowPass] = useState(false);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
   const [snapshots, setSnapshots] = useState<HistorySnapshot[]>([]);
+  const [videoSummary, setVideoSummary] = useState<CachedVideoSummary>({
+    count: 0,
+    totalBytes: 0,
+    items: [],
+  });
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (open) {
       setMsg('');
       void loadHistorySnapshots().then(setSnapshots);
+      void getCachedVideoSummary().then(setVideoSummary);
     }
   }, [open]);
 
@@ -219,6 +234,34 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
             {msg}
           </div>
         )}
+
+        {/* On-Device Cached Videos Storage Manager */}
+        <div className="space-y-2 pt-1 border-t border-line">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5 text-xs font-extrabold text-cocoa">
+              <HardDrive className="w-3.5 h-3.5" />
+              手機本機暫存影片（重整自動保留）
+            </div>
+            <span className="text-[11px] font-mono font-bold text-oatgray">
+              {videoSummary.count} 支 · {formatBytes(videoSummary.totalBytes)}
+            </span>
+          </div>
+          <p className="text-[11px] text-oatgray leading-relaxed">
+            單支 ≤ 160MB 的練習片與本機 MV 會自動留在這支手機裡（絕不上傳雲端）。清除暫存只會釋放影片空間，不會刪掉妳的歌單與落差筆記。
+          </p>
+          <button
+            disabled={videoSummary.count === 0}
+            onClick={async () => {
+              await onClearVideoCache();
+              setVideoSummary({ count: 0, totalBytes: 0, items: [] });
+              setMsg('🧹 已清除所有本機暫存影片並釋放手機空間！');
+            }}
+            className="btn-bobo w-full py-2.5 text-xs font-bold flex items-center justify-center gap-1.5 text-cocoa"
+          >
+            <Trash2 className="w-3.5 h-3.5 text-cupred" />
+            🧹 清除本機暫存影片（釋放 {formatBytes(videoSummary.totalBytes)}）
+          </button>
+        </div>
 
         {/* Local Backup & JSON Export/Import */}
         <div className="space-y-2 pt-1 border-t border-line">
