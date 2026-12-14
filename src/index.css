@@ -1,0 +1,49 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+}
+
+@layer base {
+  body {
+    -webkit-tap-highlight-color: transparent;
+    background-color: #ECE8DF;
+    color: #2D251E;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}
+
+@layer components {
+  .cream-card {
+    @apply bg-card border-[1.5px] border-line rounded-3xl shadow-[0_8px_24px_-6px_rgba(60,48,36,0.07)];
+  }
+  .cream-card-soft {
+    @apply bg-card border border-[#E2DDD1] rounded-2xl shadow-[0_4px_14px_-4px_rgba(60,48,36,0.05)];
+  }
+  .cream-input {
+    @apply bg-card border-[1.5px] border-[#D8D1C3] text-ink placeholder:text-[#9A8F82] rounded-2xl focus:border-caramel focus:ring-2 focus:ring-butter/40 outline-none transition;
+  }
+  .btn-quokka {
+    @apply bg-caramel hover:bg-[#B47E54] text-[#FFFDF9] rounded-2xl shadow-[0_3px_0_rgba(60,40,24,0.18)] active:translate-y-[1.5px] active:shadow-none transition-all disabled:opacity-50 disabled:active:translate-y-0;
+  }
+  .btn-butter {
+    @apply bg-butter hover:bg-[#E7BD52] text-ink rounded-2xl shadow-[0_3px_0_rgba(140,104,24,0.2)] active:translate-y-[1.5px] active:shadow-none transition-all disabled:opacity-50 disabled:active:translate-y-0;
+  }
+  .btn-bobo {
+    @apply bg-card hover:bg-card2 text-ink border-[1.5px] border-line rounded-2xl shadow-[0_2px_0_#E2DDD1] active:translate-y-[1px] active:shadow-none transition-all disabled:opacity-45 disabled:active:translate-y-0;
+  }
+}
+
+input[type='range'].dance-range {
+  accent-color: #C48E63;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

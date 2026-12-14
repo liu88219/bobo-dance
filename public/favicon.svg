@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">
+  <defs>
+    <filter id="crayon" x="-10%" y="-10%" width="120%" height="120%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.62" numOctaves="4" seed="5" result="n" />
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="1.9" xChannelSelector="R" yChannelSelector="G" />
+    </filter>
+  </defs>
+  <rect width="120" height="120" rx="28" fill="#DEDCD3" />
+  <g filter="url(#crayon)">
+    <path d="M59 24 C51 11, 31 16, 36 33 C27 42, 26 65, 36 74 C31 85, 34 99, 46 102 C56 105, 65 104, 75 101 C86 97, 89 83, 83 73 C93 64, 92 42, 83 33 C88 16, 68 11, 61 24 Z" fill="#C99661" />
+    <circle cx="53" cy="42" r="2.8" fill="#171210" />
+    <circle cx="67" cy="42" r="2.8" fill="#171210" />
+    <ellipse cx="60" cy="53" rx="6.2" ry="7.2" fill="#171210" />
+    <circle cx="48" cy="72" r="4.2" fill="#171210" />
+    <circle cx="72" cy="72" r="4.2" fill="#171210" />
+  </g>
+  <path d="M90 22 L90 36 A4 4 0 1 1 86 33 L86 24 L98 20 L98 33 A4 4 0 1 1 94 30 L94 23 Z" fill="#1E3158" />
+</svg>

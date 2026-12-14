@@ -1,0 +1,1923 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Cloud,
+  Columns2,
+  Download,
+  FlipHorizontal2,
+  Grid3X3,
+  Maximize2,
+  Minimize2,
+  Music,
+  Pause,
+  Play,
+  Plus,
+  RefreshCw,
+  Repeat,
+  RotateCcw,
+  Rows2,
+  Share2,
+  SlidersHorizontal,
+  Trash2,
+  Upload,
+  Video,
+  Volume2,
+  VolumeX,
+  X,
+  Youtube,
+} from 'lucide-react';
+import {
+  AudioMode,
+  DanceNote,
+  DanceWorkspaceState,
+  LayoutMode,
+  SongPreset,
+  SPEED_OPTIONS,
+} from './types/dance';
+import {
+  computeOffsetFromAnchors,
+  computePracticeTime,
+  extractYouTubeId,
+  formatTimecode,
+  isIOSDevice,
+  loadYouTubeIframeApi,
+  resolveEffectiveRate,
+  YT_DEFAULT_RATES,
+  YTPlayerInstance,
+} from './utils/youtube';
+import {
+  createDefaultSong,
+  fetchSharedSong,
+  getSavedVaultInfo,
+  loadLocalWorkspaceSync,
+  loadMergedLocalWorkspace,
+  mergeWorkspaces,
+  pullWorkspaceFromCloud,
+  pushWorkspaceToCloud,
+  requestPersistentStorage,
+  saveLocalWorkspace,
+} from './services/cloudSync';
+import { ExportModal } from './components/ExportModal';
+import { ShareSongModal } from './components/ShareSongModal';
+import { CloudSyncModal } from './components/CloudSyncModal';
+import { SongLibraryModal } from './components/SongLibraryModal';
+
+const FRAME_STEP_SEC = 1 / 30; // ~0.033s single-frame step
+
+const AUDIO_LABELS: Record<AudioMode, string> = {
+  mv: '🔊 只聽 MV 聲音',
+  practice: '🎙 只聽練習聲音',
+  both: '🔊 雙邊同時出聲',
+  mute: '🔇 全部靜音',
+};
+
+const AUDIO_ORDER: AudioMode[] = ['mv', 'practice', 'both', 'mute'];
+
+export default function App() {
+  // ---------- Persistent Workspace State ----------
+  const [workspace, setWorkspace] = useState<DanceWorkspaceState>(() => loadLocalWorkspaceSync());
+  const workspaceRef = useRef(workspace);
+  workspaceRef.current = workspace;
+
+  const activeSong: SongPreset = useMemo(() => {
+    return (
+      workspace.songs.find((s) => s.id === workspace.activeSongId) ||
+      workspace.songs[0] ||
+      createDefaultSong()
+    );
+  }, [workspace]);
+
+  // ---------- Session Media State (local Object URLs — NEVER uploaded!) ----------
+  const [localMvUrl, setLocalMvUrl] = useState<string | null>(null);
+  const [localMvName, setLocalMvName] = useState<string>('');
+  const [practiceUrl, setPracticeUrl] = useState<string | null>(null);
+  const [practiceName, setPracticeName] = useState<string>('');
+
+  const [ytInput, setYtInput] = useState<string>(activeSong.youtubeUrl || '');
+  const [ytAvailableRates, setYtAvailableRates] = useState<number[]>(YT_DEFAULT_RATES);
+  const [ytError, setYtError] = useState<string>('');
+  const [ytReady, setYtReady] = useState<boolean>(false);
+
+  // ---------- Live Playback State ----------
+  const [layout, setLayout] = useState<LayoutMode>('vertical');
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [mvTime, setMvTime] = useState<number>(0);
+  const [mvDuration, setMvDuration] = useState<number>(0);
+  const [practiceTime, setPracticeTime] = useState<number>(0);
+  const [practiceDuration, setPracticeDuration] = useState<number>(0);
+  const [waitingGapSec, setWaitingGapSec] = useState<number>(0);
+
+  // ---------- UI / Modals / Tabs ----------
+  const [activeTab, setActiveTab] = useState<'align' | 'notes' | 'share'>('align');
+  const [cleanMode, setCleanMode] = useState<boolean>(false);
+  const [showExportModal, setShowExportModal] = useState<boolean>(false);
+  const [showShareModal, setShowShareModal] = useState<boolean>(false);
+  const [showSyncModal, setShowSyncModal] = useState<boolean>(false);
+  const [showLibraryModal, setShowLibraryModal] = useState<boolean>(false);
+  const [noteInput, setNoteInput] = useState<string>('');
+  const [bannerToast, setBannerToast] = useState<string>('');
+  const [showStageTools, setShowStageTools] = useState<boolean>(false);
+
+  // ---------- Cloud Sync State ----------
+  const savedVault = useMemo(() => getSavedVaultInfo(), []);
+  const [vaultKey, setVaultKey] = useState<string | null>(savedVault?.vaultKey ?? null);
+  const [vaultSeal, setVaultSeal] = useState<string | null>(savedVault?.seal ?? null);
+  const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'synced' | 'pending'>('idle');
+  const pushPendingRef = useRef<boolean>(false);
+  const syncTimerRef = useRef<number | null>(null);
+
+  // ---------- Media Refs ----------
+  const localMvRef = useRef<HTMLVideoElement | null>(null);
+  const practiceRef = useRef<HTMLVideoElement | null>(null);
+  const ytHostRef = useRef<HTMLDivElement | null>(null);
+  const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
+  const mvInputRef = useRef<HTMLInputElement | null>(null);
+  const practiceInputRef = useRef<HTMLInputElement | null>(null);
+
+  const iosDevice = useMemo(() => isIOSDevice(), []);
+
+  // Effective playback rate synced across BOTH top and bottom
+  const effectiveSpeed = useMemo(() => {
+    return resolveEffectiveRate(activeSong.speed, activeSong.sourceMode, ytAvailableRates);
+  }, [activeSong.speed, activeSong.sourceMode, ytAvailableRates]);
+
+  const showToast = useCallback((text: string) => {
+    setBannerToast(text);
+    window.setTimeout(() => {
+      setBannerToast((prev) => (prev === text ? '' : prev));
+    }, 3400);
+  }, []);
+
+  // Keep ytInput synced when switching songs
+  useEffect(() => {
+    setYtInput(activeSong.youtubeUrl || '');
+    setYtError('');
+  }, [activeSong.id, activeSong.youtubeUrl]);
+
+  // ---------- Workspace Mutator Helper ----------
+  const commitWorkspace = useCallback(
+    (updater: (prev: DanceWorkspaceState) => DanceWorkspaceState, shouldPush = true) => {
+      setWorkspace((prev) => {
+        const next = updater(prev);
+        saveLocalWorkspace(next);
+        if (shouldPush && vaultKey && !next.isUneditedDefault) {
+          pushPendingRef.current = true;
+          if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+          syncTimerRef.current = window.setTimeout(() => {
+            setSyncStatus('syncing');
+            void pushWorkspaceToCloud(vaultKey, workspaceRef.current).then((ok) => {
+              pushPendingRef.current = !ok;
+              setSyncStatus(ok ? 'synced' : 'pending');
+            });
+          }, 700);
+        }
+        return next;
+      });
+    },
+    [vaultKey]
+  );
+
+  const updateActiveSong = useCallback(
+    (patch: Partial<SongPreset>) => {
+      const now = Date.now();
+      commitWorkspace((prev) => ({
+        ...prev,
+        updatedAt: now,
+        isUneditedDefault: false,
+        songs: prev.songs.map((s) =>
+          s.id === activeSong.id ? { ...s, ...patch, updatedAt: now } : s
+        ),
+      }));
+    },
+    [activeSong.id, commitWorkspace]
+  );
+
+  // ---------- Pull & Merge Cloud Sync (Startup + visibilitychange + focus + online) ----------
+  const syncWithCloudNow = useCallback(
+    async (explicitKey?: string) => {
+      const key = explicitKey || vaultKey;
+      if (!key) return;
+      setSyncStatus('syncing');
+      try {
+        const remote = await pullWorkspaceFromCloud(key);
+        let merged = workspaceRef.current;
+        if (remote) {
+          merged = mergeWorkspaces(workspaceRef.current, remote);
+          setWorkspace(merged);
+          saveLocalWorkspace(merged);
+        }
+        // Anti-overwrite rule: only push if local is actually edited and newer or pending
+        if (!merged.isUneditedDefault && (pushPendingRef.current || !remote || merged.updatedAt > remote.updatedAt)) {
+          const ok = await pushWorkspaceToCloud(key, merged);
+          pushPendingRef.current = !ok;
+          setSyncStatus(ok ? 'synced' : 'pending');
+        } else {
+          setSyncStatus('synced');
+        }
+      } catch {
+        setSyncStatus('pending');
+      }
+    },
+    [vaultKey]
+  );
+
+  // Startup: request persistent storage, hydrate IndexedDB, check ?share= param, sync cloud
+  useEffect(() => {
+    void requestPersistentStorage();
+    void loadMergedLocalWorkspace().then((merged) => {
+      setWorkspace(merged);
+      saveLocalWorkspace(merged);
+      if (vaultKey) {
+        void syncWithCloudNow(vaultKey);
+      }
+    });
+
+    const params = new URLSearchParams(window.location.search);
+    const shareId = params.get('share');
+    if (shareId) {
+      void fetchSharedSong(shareId).then((shared) => {
+        if (!shared) {
+          showToast('找不到這個分享歌單，請確認連結是否完整');
+          return;
+        }
+        const now = Date.now();
+        const importedSong: SongPreset = {
+          ...createDefaultSong(`shared-${shareId}`),
+          title: shared.title || '舞伴分享歌單',
+          sourceMode: shared.youtubeId ? 'youtube' : shared.sourceMode,
+          youtubeUrl: shared.youtubeUrl || '',
+          youtubeId: shared.youtubeId || '',
+          offsetSec: shared.offsetSec || 0,
+          speed: shared.speed || 1,
+          loopA: shared.loopA,
+          loopB: shared.loopB,
+          loopEnabled: shared.loopEnabled,
+          mirrorTop: shared.mirrorTop,
+          mirrorBottom: shared.mirrorBottom,
+          notes: shared.notes || [],
+          updatedAt: now,
+        };
+        commitWorkspace((prev) => {
+          const filtered = prev.songs.filter((s) => s.id !== importedSong.id);
+          return {
+            ...prev,
+            songs: [importedSong, ...filtered],
+            activeSongId: importedSong.id,
+            updatedAt: now,
+            isUneditedDefault: false,
+          };
+        });
+        showToast(`🧸 已載入舞伴分享的《${importedSong.title}》！選好妳的練舞影片就能開始比對`);
+        // Clean URL param without reload
+        const cleanUrl = `${window.location.origin}${window.location.pathname}`;
+        window.history.replaceState({}, '', cleanUrl);
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Auto-sync when switching between iPhone Safari <-> Home Screen PWA or reconnecting online
+  useEffect(() => {
+    if (!vaultKey) return;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void syncWithCloudNow(vaultKey);
+      }
+    };
+    const onFocus = () => void syncWithCloudNow(vaultKey);
+    const onOnline = () => void syncWithCloudNow(vaultKey);
+
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [vaultKey, syncWithCloudNow]);
+
+  // Revoke object URLs cleanly on unmount
+  useEffect(() => {
+    return () => {
+      if (localMvUrl) URL.revokeObjectURL(localMvUrl);
+    };
+  }, [localMvUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (practiceUrl) URL.revokeObjectURL(practiceUrl);
+    };
+  }, [practiceUrl]);
+
+  // ---------- Helper: Read & Apply Audio Modes ----------
+  const applyAudioSettings = useCallback(
+    (mode: AudioMode) => {
+      const mvMuted = mode === 'practice' || mode === 'mute';
+      const prMuted = mode === 'mv' || mode === 'mute';
+
+      if (localMvRef.current) {
+        localMvRef.current.muted = mvMuted;
+      }
+      if (ytPlayerRef.current && ytReady) {
+        try {
+          if (mvMuted) ytPlayerRef.current.mute();
+          else ytPlayerRef.current.unMute();
+        } catch {
+          // ignore
+        }
+      }
+      if (practiceRef.current) {
+        practiceRef.current.muted = prMuted;
+      }
+    },
+    [ytReady]
+  );
+
+  useEffect(() => {
+    applyAudioSettings(activeSong.audioMode);
+  }, [activeSong.audioMode, applyAudioSettings]);
+
+  // Apply playbackRate whenever effectiveSpeed changes
+  useEffect(() => {
+    if (localMvRef.current) {
+      localMvRef.current.playbackRate = effectiveSpeed;
+    }
+    if (practiceRef.current) {
+      practiceRef.current.playbackRate = effectiveSpeed;
+    }
+    if (activeSong.sourceMode === 'youtube' && ytPlayerRef.current && ytReady) {
+      try {
+        ytPlayerRef.current.setPlaybackRate(effectiveSpeed);
+      } catch {
+        // ignore
+      }
+    }
+  }, [effectiveSpeed, activeSong.sourceMode, ytReady]);
+
+  // ---------- Helper: Master Time Access & Sync Practice Video ----------
+  const getMasterTime = useCallback((): number => {
+    if (activeSong.sourceMode === 'youtube' && ytPlayerRef.current && ytReady) {
+      try {
+        const t = ytPlayerRef.current.getCurrentTime();
+        return Number.isFinite(t) ? t : 0;
+      } catch {
+        return mvTime;
+      }
+    }
+    if (localMvRef.current) {
+      return localMvRef.current.currentTime || 0;
+    }
+    return mvTime;
+  }, [activeSong.sourceMode, ytReady, mvTime]);
+
+  const syncPracticeToMvTime = useCallback(
+    (targetMvSec: number, shouldPlay: boolean) => {
+      const pr = practiceRef.current;
+      if (!pr || !practiceUrl) return;
+      const { targetSec, isBeforeStart, isAfterEnd } = computePracticeTime(
+        targetMvSec,
+        activeSong.offsetSec,
+        pr.duration
+      );
+      pr.playbackRate = effectiveSpeed;
+
+      if (isBeforeStart) {
+        setWaitingGapSec(Math.max(0, -(targetMvSec + activeSong.offsetSec)));
+        if (!pr.paused) pr.pause();
+        if (Math.abs(pr.currentTime) > 0.05) pr.currentTime = 0;
+        setPracticeTime(0);
+        return;
+      }
+
+      setWaitingGapSec(0);
+      if (isAfterEnd) {
+        if (!pr.paused) pr.pause();
+        setPracticeTime(pr.duration || targetSec);
+        return;
+      }
+
+      if (Math.abs(pr.currentTime - targetSec) > 0.08) {
+        try {
+          pr.currentTime = targetSec;
+        } catch {
+          // ignore
+        }
+      }
+      setPracticeTime(targetSec);
+      if (shouldPlay) {
+        pr.play().catch(() => {});
+      } else if (!pr.paused) {
+        pr.pause();
+      }
+    },
+    [activeSong.offsetSec, effectiveSpeed, practiceUrl]
+  );
+
+  // ---------- Mount & Manage YouTube IFrame Player ----------
+  const activeSongRef = useRef(activeSong);
+  activeSongRef.current = activeSong;
+
+  useEffect(() => {
+    if (activeSong.sourceMode !== 'youtube' || !activeSong.youtubeId) {
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.destroy();
+        } catch {
+          // ignore
+        }
+        ytPlayerRef.current = null;
+      }
+      setYtReady(false);
+      return;
+    }
+
+    let cancelled = false;
+    setYtError('');
+    setYtReady(false);
+
+    void loadYouTubeIframeApi()
+      .then(() => {
+        if (cancelled || !ytHostRef.current || !window.YT) return;
+        if (ytPlayerRef.current) {
+          try {
+            ytPlayerRef.current.destroy();
+          } catch {
+            // ignore
+          }
+          ytPlayerRef.current = null;
+        }
+
+        // Fresh inner mount node so React DOM stays intact
+        ytHostRef.current.innerHTML = '';
+        const mountEl = document.createElement('div');
+        mountEl.className = 'w-full h-full';
+        ytHostRef.current.appendChild(mountEl);
+
+        const player = new window.YT.Player(mountEl, {
+          videoId: activeSong.youtubeId,
+          width: '100%',
+          height: '100%',
+          playerVars: {
+            playsinline: 1,
+            rel: 0,
+            modestbranding: 1,
+            fs: 0,
+            controls: 1,
+            enablejsapi: 1,
+            origin: window.location.origin,
+          },
+          events: {
+            onReady: (evt) => {
+              if (cancelled) return;
+              const target = evt.target;
+              setYtReady(true);
+              const rates = target.getAvailablePlaybackRates?.() || YT_DEFAULT_RATES;
+              setYtAvailableRates(rates.length > 0 ? rates : YT_DEFAULT_RATES);
+              const dur = target.getDuration?.() || 0;
+              if (dur > 0) setMvDuration(dur);
+              const s = activeSongRef.current;
+              const eff = resolveEffectiveRate(s.speed, 'youtube', rates);
+              target.setPlaybackRate(eff);
+              if (s.audioMode === 'practice' || s.audioMode === 'mute') target.mute();
+              else target.unMute();
+            },
+            onStateChange: (evt) => {
+              if (cancelled) return;
+              const st = evt.data;
+              const pr = practiceRef.current;
+              // 1 = PLAYING
+              if (st === 1) {
+                setIsPlaying(true);
+                const dur = evt.target.getDuration?.() || 0;
+                if (dur > 0) setMvDuration(dur);
+                const actualRate = evt.target.getPlaybackRate?.() || 1;
+                if (pr) {
+                  pr.playbackRate = actualRate;
+                  const nowMv = evt.target.getCurrentTime?.() || 0;
+                  const { targetSec, isBeforeStart, isAfterEnd } = computePracticeTime(
+                    nowMv,
+                    activeSongRef.current.offsetSec,
+                    pr.duration
+                  );
+                  if (!isBeforeStart && !isAfterEnd) {
+                    if (Math.abs(pr.currentTime - targetSec) > 0.14) {
+                      pr.currentTime = targetSec;
+                    }
+                    pr.play().catch(() => {});
+                  } else {
+                    pr.pause();
+                  }
+                }
+              } else if (st === 2 || st === 0 || st === 3) {
+                // PAUSED / ENDED / BUFFERING => pause practice immediately so zero drift!
+                if (st !== 3) setIsPlaying(false);
+                if (pr && !pr.paused) pr.pause();
+              }
+            },
+            onPlaybackRateChange: (evt) => {
+              if (cancelled) return;
+              if (practiceRef.current && evt.data > 0) {
+                practiceRef.current.playbackRate = evt.data;
+              }
+            },
+            onError: (evt) => {
+              if (cancelled) return;
+              if (evt.data === 101 || evt.data === 150) {
+                setYtError('這支官方 MV 限制無法嵌入外部網頁！建議改用「本機 MV 模式」（iPhone 螢幕錄影副歌最穩又能下載 MP4）。');
+              } else {
+                setYtError('YouTube 影片載入失敗，請確認網址是否正確或改用本機 MV 模式。');
+              }
+            },
+          },
+        });
+        ytPlayerRef.current = player;
+      })
+      .catch(() => {
+        if (!cancelled) setYtError('無法連線 YouTube 播放器，請檢查網路或切換至本機 MV 模式。');
+      });
+
+    return () => {
+      cancelled = true;
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.destroy();
+        } catch {
+          // ignore
+        }
+        ytPlayerRef.current = null;
+      }
+    };
+  }, [activeSong.sourceMode, activeSong.youtubeId]);
+
+  // ---------- Unified RAF Sync & Drift Guard Loop ----------
+  useEffect(() => {
+    let rafId = 0;
+    let lastDriftCheck = performance.now();
+
+    const tick = (now: number) => {
+      const s = activeSongRef.current;
+      const pr = practiceRef.current;
+      let curMv = 0;
+
+      if (s.sourceMode === 'youtube' && ytPlayerRef.current && ytReady) {
+        try {
+          curMv = ytPlayerRef.current.getCurrentTime?.() || 0;
+        } catch {
+          curMv = 0;
+        }
+      } else if (localMvRef.current) {
+        curMv = localMvRef.current.currentTime || 0;
+      }
+
+      setMvTime(curMv);
+
+      // Handle A-B Loop
+      if (
+        isPlaying &&
+        s.loopEnabled &&
+        s.loopA !== null &&
+        s.loopB !== null &&
+        s.loopB > s.loopA + 0.3 &&
+        curMv >= s.loopB
+      ) {
+        if (s.sourceMode === 'youtube' && ytPlayerRef.current) {
+          ytPlayerRef.current.seekTo(s.loopA, true);
+        } else if (localMvRef.current) {
+          localMvRef.current.currentTime = s.loopA;
+        }
+        syncPracticeToMvTime(s.loopA, true);
+      }
+
+      // Drift guard every 260ms while playing
+      if (isPlaying && pr && practiceUrl && now - lastDriftCheck > 260) {
+        lastDriftCheck = now;
+        const { targetSec, isBeforeStart, isAfterEnd } = computePracticeTime(
+          curMv,
+          s.offsetSec,
+          pr.duration
+        );
+        if (isBeforeStart) {
+          setWaitingGapSec(Math.max(0, -(curMv + s.offsetSec)));
+          if (!pr.paused) pr.pause();
+          if (pr.currentTime > 0.05) pr.currentTime = 0;
+          setPracticeTime(0);
+        } else if (isAfterEnd) {
+          setWaitingGapSec(0);
+          if (!pr.paused) pr.pause();
+          setPracticeTime(pr.duration || targetSec);
+        } else {
+          setWaitingGapSec(0);
+          const actualRate =
+            s.sourceMode === 'youtube' && ytPlayerRef.current
+              ? ytPlayerRef.current.getPlaybackRate?.() || effectiveSpeed
+              : effectiveSpeed;
+          if (Math.abs(pr.playbackRate - actualRate) > 0.01) {
+            pr.playbackRate = actualRate;
+          }
+          const threshold = s.sourceMode === 'youtube' ? 0.24 : 0.16;
+          if (Math.abs(pr.currentTime - targetSec) > threshold) {
+            pr.currentTime = targetSec;
+          }
+          if (pr.paused) {
+            pr.play().catch(() => {});
+          }
+          setPracticeTime(pr.currentTime);
+        }
+      } else if (pr && practiceUrl) {
+        setPracticeTime(pr.currentTime || 0);
+      }
+
+      if (isPlaying) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    if (isPlaying) {
+      rafId = requestAnimationFrame(tick);
+    }
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [isPlaying, ytReady, practiceUrl, effectiveSpeed, syncPracticeToMvTime]);
+
+  // ---------- Unified Transport Actions ----------
+  const handleSeekBoth = useCallback(
+    (targetMvSec: number) => {
+      const clamped = Math.max(0, mvDuration > 0 ? Math.min(mvDuration, targetMvSec) : targetMvSec);
+      setMvTime(clamped);
+      if (activeSong.sourceMode === 'youtube' && ytPlayerRef.current && ytReady) {
+        ytPlayerRef.current.seekTo(clamped, true);
+      } else if (localMvRef.current) {
+        localMvRef.current.currentTime = clamped;
+      }
+      syncPracticeToMvTime(clamped, isPlaying);
+    },
+    [activeSong.sourceMode, ytReady, mvDuration, isPlaying, syncPracticeToMvTime]
+  );
+
+  const handleTogglePlay = useCallback(() => {
+    const hasTop =
+      activeSong.sourceMode === 'youtube'
+        ? Boolean(activeSong.youtubeId && ytReady)
+        : Boolean(localMvUrl && localMvRef.current);
+    const hasBottom = Boolean(practiceUrl && practiceRef.current);
+
+    if (!hasTop && !hasBottom) {
+      showToast('請先載入 MV 影片（或貼 YouTube 連結）與妳的練舞影片喔！');
+      return;
+    }
+
+    if (isPlaying) {
+      // Pause BOTH
+      setIsPlaying(false);
+      if (activeSong.sourceMode === 'youtube' && ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.pauseVideo();
+        } catch {
+          // ignore
+        }
+      }
+      localMvRef.current?.pause();
+      practiceRef.current?.pause();
+      return;
+    }
+
+    // Play BOTH synchronously inside user gesture (critical for iPhone Safari!)
+    applyAudioSettings(activeSong.audioMode);
+    const curMv = getMasterTime();
+
+    if (hasTop) {
+      if (activeSong.sourceMode === 'youtube' && ytPlayerRef.current) {
+        ytPlayerRef.current.setPlaybackRate(effectiveSpeed);
+        ytPlayerRef.current.playVideo();
+      } else if (localMvRef.current) {
+        localMvRef.current.playbackRate = effectiveSpeed;
+        localMvRef.current.play().catch(() => {});
+      }
+      syncPracticeToMvTime(curMv, true);
+    } else if (practiceRef.current) {
+      // Allow playing practice video solo if MV isn't loaded yet
+      practiceRef.current.playbackRate = effectiveSpeed;
+      practiceRef.current.play().catch(() => {});
+    }
+    setIsPlaying(true);
+  }, [
+    activeSong.sourceMode,
+    activeSong.youtubeId,
+    activeSong.audioMode,
+    ytReady,
+    localMvUrl,
+    practiceUrl,
+    isPlaying,
+    applyAudioSettings,
+    getMasterTime,
+    effectiveSpeed,
+    syncPracticeToMvTime,
+    showToast,
+  ]);
+
+  const handleStepFrame = useCallback(
+    (dir: -1 | 1) => {
+      if (isPlaying) {
+        setIsPlaying(false);
+        ytPlayerRef.current?.pauseVideo?.();
+        localMvRef.current?.pause();
+        practiceRef.current?.pause();
+      }
+      const step = activeSong.sourceMode === 'youtube' ? 0.05 : FRAME_STEP_SEC;
+      handleSeekBoth(Math.max(0, getMasterTime() + dir * step));
+    },
+    [isPlaying, activeSong.sourceMode, getMasterTime, handleSeekBoth]
+  );
+
+  const handleJumpToStartOrA = useCallback(() => {
+    const target = activeSong.loopA !== null ? activeSong.loopA : 0;
+    handleSeekBoth(target);
+  }, [activeSong.loopA, handleSeekBoth]);
+
+  // Nudge practice offset live (moves practice video immediately so she sees frozen poses match!)
+  const handleNudgeOffset = useCallback(
+    (delta: number) => {
+      const nextOffset = Math.round((activeSong.offsetSec + delta) * 100) / 100;
+      updateActiveSong({ offsetSec: nextOffset });
+      const curMv = getMasterTime();
+      if (practiceRef.current && practiceUrl) {
+        const { targetSec, isBeforeStart } = computePracticeTime(
+          curMv,
+          nextOffset,
+          practiceRef.current.duration
+        );
+        setWaitingGapSec(isBeforeStart ? Math.max(0, -(curMv + nextOffset)) : 0);
+        try {
+          practiceRef.current.currentTime = targetSec;
+          setPracticeTime(targetSec);
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [activeSong.offsetSec, updateActiveSong, getMasterTime, practiceUrl]
+  );
+
+  // Set current MV time & current Practice time as exact matching dance beat!
+  const handleLockAnchor = useCallback(() => {
+    const curMv = getMasterTime();
+    const curPr = practiceRef.current?.currentTime ?? practiceTime;
+    const nextOffset = computeOffsetFromAnchors(curMv, curPr);
+    updateActiveSong({ offsetSec: nextOffset });
+    setWaitingGapSec(0);
+    showToast(
+      `🎯 已鎖定對齊基準點！MV ${formatTimecode(curMv)} ↔ 練習 ${formatTimecode(curPr)}（Offset ${nextOffset >= 0 ? '+' : ''}${nextOffset.toFixed(2)}s）`
+    );
+  }, [getMasterTime, practiceTime, updateActiveSong, showToast]);
+
+  // Independent practice scrubber (paused alignment helper!)
+  const handleScrubPracticeSolo = (targetPrSec: number) => {
+    if (isPlaying) {
+      setIsPlaying(false);
+      ytPlayerRef.current?.pauseVideo?.();
+      localMvRef.current?.pause();
+      practiceRef.current?.pause();
+    }
+    if (practiceRef.current) {
+      practiceRef.current.currentTime = targetPrSec;
+    }
+    setPracticeTime(targetPrSec);
+    // Live-update offset so the alignment stays locked right where she dragged it!
+    const curMv = getMasterTime();
+    const nextOffset = computeOffsetFromAnchors(curMv, targetPrSec);
+    updateActiveSong({ offsetSec: nextOffset });
+    setWaitingGapSec(0);
+  };
+
+  // ---------- File Pickers & YouTube Loader ----------
+  const handlePickLocalMv = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (localMvUrl) URL.revokeObjectURL(localMvUrl);
+    const url = URL.createObjectURL(file);
+    setLocalMvUrl(url);
+    setLocalMvName(file.name);
+    setIsPlaying(false);
+    updateActiveSong({
+      sourceMode: 'local',
+      localMvFileName: file.name,
+      title:
+        activeSong.title === '我的練舞曲目'
+          ? file.name.replace(/\.[^.]+$/, '').slice(0, 28)
+          : activeSong.title,
+    });
+    e.target.value = '';
+  };
+
+  const handlePickPractice = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (practiceUrl) URL.revokeObjectURL(practiceUrl);
+    const url = URL.createObjectURL(file);
+    setPracticeUrl(url);
+    setPracticeName(file.name);
+    setIsPlaying(false);
+
+    if (activeSong.practiceFileName && activeSong.practiceFileName === file.name && activeSong.offsetSec !== 0) {
+      showToast(`🧸 偵測到同一支練舞影片，已自動套用上次對齊秒數（Offset ${activeSong.offsetSec >= 0 ? '+' : ''}${activeSong.offsetSec.toFixed(2)}s）`);
+    } else {
+      updateActiveSong({ practiceFileName: file.name });
+    }
+    e.target.value = '';
+  };
+
+  const handleApplyYouTubeUrl = (e: React.FormEvent) => {
+    e.preventDefault();
+    const id = extractYouTubeId(ytInput);
+    if (!id) {
+      setYtError('請貼上有效的 YouTube 網址（支援一般 MV、Shorts 或 youtu.be 短連結）');
+      return;
+    }
+    setYtError('');
+    setIsPlaying(false);
+    updateActiveSong({
+      sourceMode: 'youtube',
+      youtubeUrl: ytInput.trim(),
+      youtubeId: id,
+    });
+  };
+
+  // ---------- Dance Notes ----------
+  const handleAddNote = (e: React.FormEvent) => {
+    e.preventDefault();
+    const txt = noteInput.trim();
+    if (!txt) return;
+    const curMv = getMasterTime();
+    const newNote: DanceNote = {
+      id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      mvTimeSec: Math.round(curMv * 100) / 100,
+      text: txt,
+      createdAt: Date.now(),
+    };
+    const nextNotes = [...activeSong.notes, newNote].sort((a, b) => a.mvTimeSec - b.mvTimeSec);
+    updateActiveSong({ notes: nextNotes });
+    setNoteInput('');
+  };
+
+  const handleDeleteNote = (noteId: string) => {
+    updateActiveSong({ notes: activeSong.notes.filter((n) => n.id !== noteId) });
+  };
+
+  // ---------- Song Library Actions ----------
+  const handleCreateSong = (title: string) => {
+    const now = Date.now();
+    const nextSong: SongPreset = {
+      ...createDefaultSong(`song-${now}`),
+      title,
+      updatedAt: now,
+    };
+    commitWorkspace((prev) => ({
+      ...prev,
+      songs: [nextSong, ...prev.songs],
+      activeSongId: nextSong.id,
+      updatedAt: now,
+      isUneditedDefault: false,
+    }));
+    setIsPlaying(false);
+  };
+
+  const handleDeleteSong = (songId: string) => {
+    const now = Date.now();
+    commitWorkspace((prev) => {
+      const remaining = prev.songs.filter((s) => s.id !== songId);
+      const safeSongs = remaining.length > 0 ? remaining : [createDefaultSong()];
+      return {
+        ...prev,
+        songs: safeSongs,
+        activeSongId:
+          prev.activeSongId === songId ? safeSongs[0].id : prev.activeSongId,
+        deletedSongIds: { ...prev.deletedSongIds, [songId]: now },
+        updatedAt: now,
+        isUneditedDefault: false,
+      };
+    });
+  };
+
+  // ---------- Stage Height Calculation ----------
+  const topFlexPercent = Math.round(activeSong.splitRatio * 100);
+  const bottomFlexPercent = 100 - topFlexPercent;
+
+  return (
+    <div className="min-h-screen bg-canvas text-ink pb-8">
+      {/* Hidden File Inputs */}
+      <input
+        ref={mvInputRef}
+        type="file"
+        accept="video/*"
+        onChange={handlePickLocalMv}
+        className="hidden"
+      />
+      <input
+        ref={practiceInputRef}
+        type="file"
+        accept="video/*"
+        onChange={handlePickPractice}
+        className="hidden"
+      />
+
+      {/* Main Centered Mobile-First Shell */}
+      <div className="max-w-lg mx-auto px-3 pt-2.5 space-y-2.5">
+        {/* Top App Bar */}
+        {!cleanMode && (
+          <header className="flex items-center justify-between gap-2">
+            <button
+              onClick={() => setShowLibraryModal(true)}
+              className="flex items-center gap-2.5 min-w-0 text-left group"
+              title="切換或新增練舞歌單"
+            >
+              <img
+                src="./assets/bobo-dance-icon.webp"
+                alt="bobo-dance"
+                className="w-10 h-10 rounded-2xl object-cover border border-line shadow-sm shrink-0"
+              />
+              <div className="min-w-0">
+                <div className="flex items-center gap-1">
+                  <span className="text-base font-extrabold leading-tight truncate text-ink">
+                    {activeSong.title}
+                  </span>
+                  <ChevronDown className="w-4 h-4 text-oatgray shrink-0 group-hover:text-ink" />
+                </div>
+                <div className="text-[11px] font-bold text-oatgray flex items-center gap-1.5">
+                  <span>bobo-dance</span>
+                  {vaultSeal && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-card2 text-cocoa font-mono">
+                      {vaultSeal}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </button>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                onClick={() => setShowSyncModal(true)}
+                className="btn-bobo w-9 h-9 flex items-center justify-center relative"
+                title="跨瀏覽器雲端同步＆備份"
+              >
+                {syncStatus === 'syncing' ? (
+                  <RefreshCw className="w-4 h-4 animate-spin text-caramel" />
+                ) : (
+                  <Cloud className="w-4 h-4 text-cocoa" />
+                )}
+                {syncStatus === 'pending' && (
+                  <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-cupred border border-card" />
+                )}
+              </button>
+
+              <button
+                onClick={() => setLayout((l) => (l === 'vertical' ? 'horizontal' : 'vertical'))}
+                className="btn-bobo px-2.5 h-9 text-xs font-extrabold flex items-center gap-1"
+                title="切換上下／左右並排"
+              >
+                {layout === 'vertical' ? (
+                  <>
+                    <Rows2 className="w-3.5 h-3.5" />
+                    <span>上下</span>
+                  </>
+                ) : (
+                  <>
+                    <Columns2 className="w-3.5 h-3.5" />
+                    <span>左右</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                onClick={() => setShowExportModal(true)}
+                className="btn-butter px-3 h-9 text-xs font-extrabold flex items-center gap-1"
+                title="下載上下對比影片"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>匯出</span>
+              </button>
+            </div>
+          </header>
+        )}
+
+        {/* Toast Notification */}
+        {bannerToast && !cleanMode && (
+          <div className="px-3.5 py-2 rounded-2xl bg-[#FDF6E3] border border-butter text-xs font-bold text-ink shadow-sm flex items-center justify-between gap-2">
+            <span>{bannerToast}</span>
+            <button onClick={() => setBannerToast('')} className="text-oatgray shrink-0">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Source Mode Switcher Pill */}
+        {!cleanMode && (
+          <div className="p-1 rounded-2xl bg-stage grid grid-cols-2 gap-1 text-xs font-extrabold">
+            <button
+              onClick={() => {
+                setIsPlaying(false);
+                updateActiveSong({ sourceMode: 'local' });
+              }}
+              className={`py-2 rounded-xl flex items-center justify-center gap-1.5 transition ${
+                activeSong.sourceMode === 'local'
+                  ? 'bg-card text-ink shadow-sm'
+                  : 'text-cocoa hover:text-ink'
+              }`}
+            >
+              <Video className="w-3.5 h-3.5 text-caramel" />
+              <span>本機 MV（全倍速＋下載）</span>
+            </button>
+            <button
+              onClick={() => {
+                setIsPlaying(false);
+                updateActiveSong({ sourceMode: 'youtube' });
+              }}
+              className={`py-2 rounded-xl flex items-center justify-center gap-1.5 transition ${
+                activeSong.sourceMode === 'youtube'
+                  ? 'bg-card text-ink shadow-sm'
+                  : 'text-cocoa hover:text-ink'
+              }`}
+            >
+              <Youtube className="w-3.5 h-3.5 text-cupred" />
+              <span>YouTube 網址</span>
+            </button>
+          </div>
+        )}
+
+        {/* YouTube URL Input Strip (when in YouTube mode) */}
+        {!cleanMode && activeSong.sourceMode === 'youtube' && (
+          <form onSubmit={handleApplyYouTubeUrl} className="flex items-center gap-1.5">
+            <input
+              type="url"
+              value={ytInput}
+              onChange={(e) => setYtInput(e.target.value)}
+              placeholder="貼上 YouTube MV / Shorts / 鏡像版網址..."
+              className="cream-input flex-1 px-3.5 py-2 text-xs font-bold min-w-0"
+            />
+            <button
+              type="submit"
+              className="btn-butter px-3.5 py-2 text-xs font-extrabold shrink-0"
+            >
+              載入 MV
+            </button>
+          </form>
+        )}
+
+        {/* DUAL VIDEO STAGE (Expands to fullscreen in Clean Recording Mode!) */}
+        <section
+          className={
+            cleanMode
+              ? 'fixed inset-0 z-40 bg-espresso p-2 flex flex-col gap-1.5'
+              : 'rounded-3xl bg-espresso p-1.5 border border-[#3B322B] shadow-lg flex flex-col gap-1.5'
+          }
+        >
+          {/* Video Panes Container */}
+          <div
+            className={`flex gap-1.5 ${
+              layout === 'vertical' ? 'flex-col' : 'flex-row'
+            } ${cleanMode ? 'flex-1 min-h-0' : layout === 'vertical' ? 'h-[430px] sm:h-[490px]' : 'h-[260px] sm:h-[310px]'}`}
+          >
+            {/* TOP / LEFT PANE: Reference MV */}
+            <div
+              style={{ flexBasis: `${topFlexPercent}%` }}
+              className="relative flex-1 min-h-0 min-w-0 rounded-2xl overflow-hidden bg-[#161310] flex items-center justify-center"
+            >
+              {/* Corner Badges */}
+              <div className="absolute top-2 left-2 z-20 flex items-center gap-1.5 pointer-events-none">
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-butter/95 text-ink shadow-sm">
+                  {activeSong.sourceMode === 'youtube' ? 'YT MV' : 'MV 原版'}
+                </span>
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold bg-ink/75 text-card">
+                  {formatTimecode(mvTime)}
+                </span>
+              </div>
+
+              {/* Corner Actions (hidden in clean mode) */}
+              {!cleanMode && (
+                <div className="absolute top-2 right-2 z-20 flex items-center gap-1">
+                  {activeSong.sourceMode === 'local' && (
+                    <button
+                      onClick={() => mvInputRef.current?.click()}
+                      className="px-2 py-1 rounded-full text-[11px] font-bold bg-card/20 hover:bg-card/30 text-card backdrop-blur-sm flex items-center gap-1"
+                    >
+                      <Upload className="w-3 h-3" />
+                      {localMvUrl ? '換片' : '選片'}
+                    </button>
+                  )}
+                  <button
+                    onClick={() => updateActiveSong({ mirrorTop: !activeSong.mirrorTop })}
+                    className={`px-2 py-1 rounded-full text-[11px] font-bold backdrop-blur-sm flex items-center gap-1 ${
+                      activeSong.mirrorTop
+                        ? 'bg-butter text-ink'
+                        : 'bg-card/20 text-card hover:bg-card/30'
+                    }`}
+                    title="左右鏡像翻轉 MV"
+                  >
+                    <FlipHorizontal2 className="w-3 h-3" />
+                    鏡像
+                  </button>
+                </div>
+              )}
+
+              {/* Local MV Video OR YouTube Player OR Minimal Empty State */}
+              {activeSong.sourceMode === 'local' ? (
+                localMvUrl ? (
+                  <video
+                    ref={localMvRef}
+                    src={localMvUrl}
+                    playsInline
+                    preload="auto"
+                    onLoadedMetadata={(e) => {
+                      const v = e.currentTarget;
+                      setMvDuration(v.duration || 0);
+                      v.playbackRate = effectiveSpeed;
+                      applyAudioSettings(activeSong.audioMode);
+                    }}
+                    onEnded={() => {
+                      setIsPlaying(false);
+                      practiceRef.current?.pause();
+                    }}
+                    className={`w-full h-full ${
+                      activeSong.fitMode === 'cover' ? 'object-cover' : 'object-contain'
+                    } ${activeSong.mirrorTop ? '-scale-x-100' : ''}`}
+                  />
+                ) : (
+                  <button
+                    onClick={() => mvInputRef.current?.click()}
+                    className="w-full h-full flex flex-col items-center justify-center gap-2 p-4 text-center hover:bg-white/[0.03] transition"
+                  >
+                    <div className="w-11 h-11 rounded-2xl bg-butter/15 border-[1.5px] border-dashed border-butter/70 flex items-center justify-center text-butter">
+                      <Video className="w-5 h-5" />
+                    </div>
+                    <div className="text-xs font-extrabold text-card">
+                      從相簿挑選 MV（或螢幕錄影副歌 / 舞伴影片）
+                    </div>
+                    <div className="text-[11px] text-[#A69B8D]">
+                      本機 MV 支援全部 6 段倍速與一鍵下載 MP4 對比影片
+                    </div>
+                  </button>
+                )
+              ) : ytError ? (
+                <div className="p-4 text-center space-y-2.5 max-w-xs">
+                  <p className="text-xs font-bold text-[#F5C1BD] leading-relaxed">{ytError}</p>
+                  <button
+                    onClick={() => {
+                      setYtError('');
+                      updateActiveSong({ sourceMode: 'local' });
+                      mvInputRef.current?.click();
+                    }}
+                    className="btn-butter px-3.5 py-2 text-xs font-extrabold"
+                  >
+                    🔄 改選本機 MV 影片
+                  </button>
+                </div>
+              ) : activeSong.youtubeId ? (
+                <div
+                  ref={ytHostRef}
+                  className={`w-full h-full ${activeSong.mirrorTop ? '-scale-x-100' : ''}`}
+                />
+              ) : (
+                <div className="flex flex-col items-center justify-center gap-2 p-4 text-center">
+                  <div className="w-11 h-11 rounded-2xl bg-cupred/20 border-[1.5px] border-dashed border-cupred/70 flex items-center justify-center text-[#F5A8A2]">
+                    <Youtube className="w-5 h-5" />
+                  </div>
+                  <div className="text-xs font-extrabold text-card">在上方貼上 YouTube MV 網址</div>
+                  <div className="text-[11px] text-[#A69B8D]">
+                    支援 Dance Practice、鏡像教學、Shorts（自動同步下方練舞片）
+                  </div>
+                </div>
+              )}
+
+              {/* Alignment Grid Overlay (MV) */}
+              {activeSong.showGrid && (
+                <div className="pointer-events-none absolute inset-0 z-10">
+                  <div className="absolute inset-y-0 left-1/3 border-l border-card/15" />
+                  <div className="absolute inset-y-0 left-2/3 border-l border-card/15" />
+                  <div className="absolute inset-x-0 top-1/3 border-t border-card/15" />
+                  <div className="absolute inset-x-0 top-2/3 border-t border-card/15" />
+                  <div className="absolute inset-y-0 left-1/2 border-l border-dashed border-butter/55" />
+                </div>
+              )}
+            </div>
+
+            {/* BOTTOM / RIGHT PANE: My Practice Video */}
+            <div
+              style={{ flexBasis: `${bottomFlexPercent}%` }}
+              className="relative flex-1 min-h-0 min-w-0 rounded-2xl overflow-hidden bg-[#14110E] flex items-center justify-center"
+            >
+              {/* Corner Badges */}
+              <div className="absolute top-2 left-2 z-20 flex items-center gap-1.5 pointer-events-none">
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-caramel/95 text-[#FFFDF9] shadow-sm">
+                  我的練習
+                </span>
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold bg-ink/75 text-card">
+                  {formatTimecode(practiceTime)}
+                </span>
+              </div>
+
+              {/* Waiting-for-beat-1 indicator when offset puts practice start later */}
+              {practiceUrl && waitingGapSec > 0.05 && (
+                <div className="absolute bottom-2.5 left-1/2 -translate-x-1/2 z-20 px-3 py-1 rounded-full bg-ink/85 border border-caramel/60 text-[11px] font-bold text-butter whitespace-nowrap">
+                  ⏳ 等待對齊起跳拍點（還有 {waitingGapSec.toFixed(1)}s）
+                </div>
+              )}
+
+              {/* Corner Actions (hidden in clean mode) */}
+              {!cleanMode && (
+                <div className="absolute top-2 right-2 z-20 flex items-center gap-1">
+                  <button
+                    onClick={() => practiceInputRef.current?.click()}
+                    className="px-2 py-1 rounded-full text-[11px] font-bold bg-card/20 hover:bg-card/30 text-card backdrop-blur-sm flex items-center gap-1"
+                  >
+                    <Upload className="w-3 h-3" />
+                    {practiceUrl ? '換片' : '選片'}
+                  </button>
+                  <button
+                    onClick={() => updateActiveSong({ mirrorBottom: !activeSong.mirrorBottom })}
+                    className={`px-2 py-1 rounded-full text-[11px] font-bold backdrop-blur-sm flex items-center gap-1 ${
+                      activeSong.mirrorBottom
+                        ? 'bg-butter text-ink'
+                        : 'bg-card/20 text-card hover:bg-card/30'
+                    }`}
+                    title="左右鏡像翻轉我的練習影片"
+                  >
+                    <FlipHorizontal2 className="w-3 h-3" />
+                    鏡像
+                  </button>
+                </div>
+              )}
+
+              {/* Practice <video> OR Minimal Empty State */}
+              {practiceUrl ? (
+                <video
+                  ref={practiceRef}
+                  src={practiceUrl}
+                  playsInline
+                  muted={activeSong.audioMode === 'mv' || activeSong.audioMode === 'mute'}
+                  preload="auto"
+                  onLoadedMetadata={(e) => {
+                    const v = e.currentTarget;
+                    setPracticeDuration(v.duration || 0);
+                    v.playbackRate = effectiveSpeed;
+                    applyAudioSettings(activeSong.audioMode);
+                    syncPracticeToMvTime(getMasterTime(), false);
+                  }}
+                  className={`w-full h-full ${
+                    activeSong.fitMode === 'cover' ? 'object-cover' : 'object-contain'
+                  } ${activeSong.mirrorBottom ? '-scale-x-100' : ''}`}
+                />
+              ) : (
+                <button
+                  onClick={() => practiceInputRef.current?.click()}
+                  className="w-full h-full flex flex-col items-center justify-center gap-2 p-4 text-center hover:bg-white/[0.03] transition"
+                >
+                  <div className="w-11 h-11 rounded-2xl bg-caramel/20 border-[1.5px] border-dashed border-caramel/80 flex items-center justify-center text-[#DFB189]">
+                    <Upload className="w-5 h-5" />
+                  </div>
+                  <div className="text-xs font-extrabold text-card">
+                    從 iPhone 相簿挑選我的練舞影片
+                  </div>
+                  <div className="text-[11px] text-[#A69B8D]">
+                    僅在手機本機播放，絕不上傳雲端
+                  </div>
+                </button>
+              )}
+
+              {/* Alignment Grid Overlay (Practice) */}
+              {activeSong.showGrid && (
+                <div className="pointer-events-none absolute inset-0 z-10">
+                  <div className="absolute inset-y-0 left-1/3 border-l border-card/15" />
+                  <div className="absolute inset-y-0 left-2/3 border-l border-card/15" />
+                  <div className="absolute inset-x-0 top-1/3 border-t border-card/15" />
+                  <div className="absolute inset-x-0 top-2/3 border-t border-card/15" />
+                  <div className="absolute inset-y-0 left-1/2 border-l border-dashed border-caramel/65" />
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Stage Footer Strip: Sync status + Quick Grid/Fit/Ratio Toggle (or Clean Mode Footer) */}
+          {cleanMode ? (
+            <div className="flex items-center justify-between px-2.5 py-1.5 text-xs text-[#D6CEC2]">
+              <div className="flex items-center gap-2 font-bold truncate">
+                <span>🧸 bobo-dance · {activeSong.title}</span>
+                <span className="px-2 py-0.5 rounded-full bg-[#382F27] text-butter font-mono">
+                  {effectiveSpeed}x
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  onClick={handleJumpToStartOrA}
+                  className="px-2.5 py-1 rounded-full bg-card/15 text-card font-bold"
+                >
+                  ↺
+                </button>
+                <button
+                  onClick={handleTogglePlay}
+                  className="px-3 py-1 rounded-full bg-caramel text-card font-extrabold"
+                >
+                  {isPlaying ? '⏸' : '▶'}
+                </button>
+                <button
+                  onClick={() => setCleanMode(false)}
+                  className="px-3 py-1 rounded-full bg-card/90 text-ink font-extrabold"
+                >
+                  ✕ 結束
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="px-2 py-0.5 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[#E7DFD2]">
+                <span className="flex items-center gap-1.5 font-bold truncate">
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      practiceUrl && (localMvUrl || activeSong.youtubeId)
+                        ? 'bg-[#86C68C]'
+                        : 'bg-butter'
+                    }`}
+                  />
+                  Offset{' '}
+                  <span className="font-mono text-butter">
+                    {activeSong.offsetSec >= 0 ? '+' : ''}
+                    {activeSong.offsetSec.toFixed(2)}s
+                  </span>
+                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    onClick={() => updateActiveSong({ showGrid: !activeSong.showGrid })}
+                    className={`px-2 py-0.5 rounded-full font-bold flex items-center gap-1 ${
+                      activeSong.showGrid ? 'bg-butter text-ink' : 'bg-[#332B24] text-[#D6CEC2]'
+                    }`}
+                    title="顯示九宮格與身體中線輔助線"
+                  >
+                    <Grid3X3 className="w-3 h-3" />
+                    格線
+                  </button>
+                  <button
+                    onClick={() =>
+                      updateActiveSong({
+                        fitMode: activeSong.fitMode === 'contain' ? 'cover' : 'contain',
+                      })
+                    }
+                    className="px-2 py-0.5 rounded-full font-bold bg-[#332B24] text-[#D6CEC2] flex items-center gap-1"
+                    title="切換完整顯示或填滿裁切"
+                  >
+                    {activeSong.fitMode === 'contain' ? (
+                      <>
+                        <Minimize2 className="w-3 h-3" />
+                        完整
+                      </>
+                    ) : (
+                      <>
+                        <Maximize2 className="w-3 h-3" />
+                        填滿
+                      </>
+                    )}
+                  </button>
+                  <button
+                    onClick={() => setShowStageTools((v) => !v)}
+                    className={`px-2 py-0.5 rounded-full font-bold flex items-center gap-1 ${
+                      showStageTools ? 'bg-butter text-ink' : 'bg-[#332B24] text-[#D6CEC2]'
+                    }`}
+                    title="調整上下畫面比例"
+                  >
+                    <SlidersHorizontal className="w-3 h-3" />
+                    比例
+                  </button>
+                </div>
+              </div>
+
+              {showStageTools && (
+                <div className="flex items-center gap-2 px-1 pb-1 text-[11px] text-[#D6CEC2]">
+                  <span>MV {topFlexPercent}%</span>
+                  <input
+                    type="range"
+                    min={30}
+                    max={70}
+                    value={topFlexPercent}
+                    onChange={(e) =>
+                      updateActiveSong({ splitRatio: Number(e.target.value) / 100 })
+                    }
+                    className="dance-range flex-1 h-1.5"
+                  />
+                  <span>練習 {bottomFlexPercent}%</span>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* Playback Controls & Feature Tabs (Hidden in Clean Mode) */}
+        {!cleanMode && (
+          <div className="space-y-2.5">
+            {/* Unified Timeline + Main Play/Pause + Frame Stepping */}
+            <div className="cream-card-soft px-3.5 py-2.5 space-y-2">
+              <div className="space-y-1">
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(1, mvDuration || practiceDuration || 60)}
+                  step={0.05}
+                  value={Math.min(mvTime, Math.max(1, mvDuration || practiceDuration || 60))}
+                  onChange={(e) => handleSeekBoth(Number(e.target.value))}
+                  className="dance-range w-full h-2 cursor-pointer"
+                />
+                <div className="flex items-center justify-between text-[11px] font-mono text-oatgray">
+                  <span>{formatTimecode(mvTime, false)}</span>
+                  {activeSong.loopEnabled &&
+                    activeSong.loopA !== null &&
+                    activeSong.loopB !== null && (
+                      <span className="text-caramel font-bold">
+                        🔁 {formatTimecode(activeSong.loopA, false)} ~{' '}
+                        {formatTimecode(activeSong.loopB, false)}
+                      </span>
+                    )}
+                  <span>{formatTimecode(mvDuration || practiceDuration, false)}</span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => handleStepFrame(-1)}
+                  className="btn-bobo px-2.5 py-2 text-xs font-extrabold flex items-center gap-0.5"
+                  title="定格後退一格"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>1格</span>
+                </button>
+                <button
+                  onClick={handleJumpToStartOrA}
+                  className="btn-bobo px-2.5 py-2 text-xs font-extrabold flex items-center gap-1"
+                  title="回到起點或 A 點"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>{activeSong.loopA !== null ? 'A點' : '重頭'}</span>
+                </button>
+                <button
+                  onClick={handleTogglePlay}
+                  className="btn-quokka flex-1 py-2.5 text-sm font-extrabold flex items-center justify-center gap-1.5"
+                >
+                  {isPlaying ? (
+                    <>
+                      <Pause className="w-4 h-4 fill-current" />
+                      <span>同步暫停</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-4 h-4 fill-current" />
+                      <span>同步播放</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  onClick={() => handleStepFrame(1)}
+                  className="btn-bobo px-2.5 py-2 text-xs font-extrabold flex items-center gap-0.5"
+                  title="定格前進一格"
+                >
+                  <span>1格</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {/* 6-Step Synchronized Speed Bar (0.5x ~ 1x) */}
+            <div className="cream-card-soft px-3.5 py-2.5 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-extrabold text-cocoa">同步變速</span>
+                <span className="text-[11px] font-bold text-oatgray">
+                  {activeSong.sourceMode === 'local'
+                    ? `雙本機全檔位精準同步（目前 ${effectiveSpeed}x）`
+                    : `YT 模式自動同步至 ${effectiveSpeed}x（切本機 MV 解鎖 0.8~0.9x）`}
+                </span>
+              </div>
+              <div className="grid grid-cols-6 gap-1">
+                {SPEED_OPTIONS.map((rate) => {
+                  const supportedInYt = ytAvailableRates.some((r) => Math.abs(r - rate) < 0.001);
+                  const disabled = activeSong.sourceMode === 'youtube' && !supportedInYt;
+                  const active = Math.abs(effectiveSpeed - rate) < 0.001;
+                  return (
+                    <button
+                      key={rate}
+                      disabled={disabled}
+                      onClick={() => updateActiveSong({ speed: rate })}
+                      className={`py-2 rounded-xl text-xs font-extrabold transition ${
+                        disabled
+                          ? 'bg-card2 text-[#B8AFA3] opacity-55 cursor-not-allowed'
+                          : active
+                            ? 'bg-butter text-ink shadow-sm'
+                            : 'bg-card2 text-cocoa hover:bg-[#E7E2D7]'
+                      }`}
+                      title={disabled ? '切換「本機 MV」即可使用此微調倍速' : `${rate}x`}
+                    >
+                      {rate}x
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 3 Compact Feature Tabs */}
+            <div className="cream-card-soft p-3 space-y-3">
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-2xl bg-card2 text-xs font-extrabold">
+                <button
+                  onClick={() => setActiveTab('align')}
+                  className={`py-2 rounded-xl transition ${
+                    activeTab === 'align' ? 'bg-card text-ink shadow-sm' : 'text-cocoa'
+                  }`}
+                >
+                  🎯 對齊與循環
+                </button>
+                <button
+                  onClick={() => setActiveTab('notes')}
+                  className={`py-2 rounded-xl transition ${
+                    activeTab === 'notes' ? 'bg-card text-ink shadow-sm' : 'text-cocoa'
+                  }`}
+                >
+                  📝 落差筆記 ({activeSong.notes.length})
+                </button>
+                <button
+                  onClick={() => setActiveTab('share')}
+                  className={`py-2 rounded-xl transition ${
+                    activeTab === 'share' ? 'bg-card text-ink shadow-sm' : 'text-cocoa'
+                  }`}
+                >
+                  ⬇️ 下載＆共用
+                </button>
+              </div>
+
+              {/* TAB 1: Alignment, Solo Practice Scrubber, A-B Loop & Audio */}
+              {activeTab === 'align' && (
+                <div className="space-y-3">
+                  {/* Independent Practice Alignment Scrubber (when practice video loaded) */}
+                  {practiceUrl && practiceDuration > 0 && (
+                    <div className="p-2.5 rounded-2xl bg-card2 space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] font-bold">
+                        <span className="text-cocoa">
+                          ✨ 單獨拖動「我的練習」畫面對齊 MV 定格動作
+                        </span>
+                        <span className="font-mono text-caramel">
+                          {formatTimecode(practiceTime)}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={practiceDuration}
+                        step={0.02}
+                        value={Math.min(practiceTime, practiceDuration)}
+                        onChange={(e) => handleScrubPracticeSolo(Number(e.target.value))}
+                        className="dance-range w-full h-2 cursor-pointer"
+                      />
+                    </div>
+                  )}
+
+                  {/* Fine Offset Nudging */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-bold text-oatgray">
+                      <span>練習影片拍點微調（早／晚調到完全重疊）</span>
+                      <button
+                        onClick={() => handleNudgeOffset(-activeSong.offsetSec)}
+                        className="underline hover:text-ink"
+                      >
+                        歸零
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <button
+                        onClick={() => handleNudgeOffset(-0.5)}
+                        className="btn-bobo flex-1 py-2 text-xs font-extrabold"
+                      >
+                        -0.5s
+                      </button>
+                      <button
+                        onClick={() => handleNudgeOffset(-0.1)}
+                        className="btn-bobo flex-1 py-2 text-xs font-extrabold"
+                      >
+                        -0.1s
+                      </button>
+                      <button
+                        onClick={handleLockAnchor}
+                        className="btn-butter px-3 py-2 text-xs font-extrabold shrink-0"
+                      >
+                        設基準點
+                      </button>
+                      <button
+                        onClick={() => handleNudgeOffset(0.1)}
+                        className="btn-bobo flex-1 py-2 text-xs font-extrabold"
+                      >
+                        +0.1s
+                      </button>
+                      <button
+                        onClick={() => handleNudgeOffset(0.5)}
+                        className="btn-bobo flex-1 py-2 text-xs font-extrabold"
+                      >
+                        +0.5s
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* A-B Loop Controls */}
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button
+                      onClick={() => {
+                        const a = Math.round(getMasterTime() * 100) / 100;
+                        updateActiveSong({
+                          loopA: a,
+                          loopB:
+                            activeSong.loopB !== null && activeSong.loopB <= a
+                              ? null
+                              : activeSong.loopB,
+                        });
+                        showToast(`已設起點 A：${formatTimecode(a, false)}`);
+                      }}
+                      className="btn-bobo py-2 text-xs font-bold"
+                    >
+                      設 A 點 {activeSong.loopA !== null ? `(${formatTimecode(activeSong.loopA, false)})` : ''}
+                    </button>
+                    <button
+                      onClick={() => {
+                        const b = Math.round(getMasterTime() * 100) / 100;
+                        const a = activeSong.loopA ?? 0;
+                        if (b <= a + 0.3) {
+                          showToast('終點 B 必須晚於起點 A 喔！');
+                          return;
+                        }
+                        updateActiveSong({ loopA: a, loopB: b, loopEnabled: true });
+                        showToast(`已開啟 A-B 循環：${formatTimecode(a, false)} ~ ${formatTimecode(b, false)}`);
+                      }}
+                      className="btn-bobo py-2 text-xs font-bold"
+                    >
+                      設 B 點 {activeSong.loopB !== null ? `(${formatTimecode(activeSong.loopB, false)})` : ''}
+                    </button>
+                    <button
+                      onClick={() => updateActiveSong({ loopEnabled: !activeSong.loopEnabled })}
+                      className={`py-2 rounded-2xl text-xs font-extrabold border flex items-center justify-center gap-1 ${
+                        activeSong.loopEnabled
+                          ? 'bg-butter border-[#DFB64E] text-ink'
+                          : 'bg-card border-line text-cocoa'
+                      }`}
+                    >
+                      <Repeat className="w-3.5 h-3.5" />
+                      {activeSong.loopEnabled ? '循環：開' : '循環：關'}
+                    </button>
+                  </div>
+
+                  {/* Audio Mode Switcher */}
+                  <div className="space-y-1">
+                    <button
+                      onClick={() => {
+                        const nextIdx = (AUDIO_ORDER.indexOf(activeSong.audioMode) + 1) % AUDIO_ORDER.length;
+                        updateActiveSong({ audioMode: AUDIO_ORDER[nextIdx] });
+                      }}
+                      className="btn-bobo w-full py-2.5 px-3 text-xs font-extrabold flex items-center justify-between"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        {activeSong.audioMode === 'mute' ? (
+                          <VolumeX className="w-4 h-4 text-oatgray" />
+                        ) : (
+                          <Volume2 className="w-4 h-4 text-caramel" />
+                        )}
+                        {AUDIO_LABELS[activeSong.audioMode]}
+                      </span>
+                      <span className="text-[11px] text-oatgray">點我切換</span>
+                    </button>
+                    {iosDevice && activeSong.audioMode === 'both' && (
+                      <p className="text-[11px] font-bold text-cupred px-1">
+                        ⚠️ iPhone 同時開雙聲可能會讓系統自動暫停其中一支影片，建議切回「只聽 MV 聲音」最順！
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 2: Timestamped Dance Gap Notes */}
+              {activeTab === 'notes' && (
+                <div className="space-y-2.5">
+                  <form onSubmit={handleAddNote} className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={noteInput}
+                      onChange={(e) => setNoteInput(e.target.value)}
+                      placeholder={`在 ${formatTimecode(mvTime, false)} 記下動作落差（例：右手慢半拍）`}
+                      className="cream-input flex-1 px-3 py-2 text-xs font-bold min-w-0"
+                    />
+                    <button
+                      type="submit"
+                      className="btn-butter px-3 py-2 text-xs font-extrabold flex items-center gap-1 shrink-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      記錄
+                    </button>
+                  </form>
+
+                  {activeSong.notes.length === 0 ? (
+                    <div className="p-4 rounded-2xl bg-card2 text-center space-y-1.5">
+                      <img
+                        src="./assets/bobo-dance-banner.webp"
+                        alt="Quokka & BOBO 練舞筆記"
+                        className="w-48 mx-auto rounded-xl border border-line"
+                      />
+                      <div className="text-xs font-extrabold text-ink pt-1">
+                        看到哪裡拍子不準，馬上按上方記錄！
+                      </div>
+                      <div className="text-[11px] text-oatgray">
+                        點筆記可以直接跳回那一秒重播比對，還能分享給舞伴一起看
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5 max-h-52 overflow-y-auto">
+                      {activeSong.notes.map((note) => (
+                        <div
+                          key={note.id}
+                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-card2"
+                        >
+                          <button
+                            onClick={() => handleSeekBoth(note.mvTimeSec)}
+                            className="flex-1 text-left text-xs min-w-0"
+                          >
+                            <span className="font-mono font-extrabold text-caramel mr-2">
+                              {formatTimecode(note.mvTimeSec)}
+                            </span>
+                            <span className="font-bold text-ink break-words">{note.text}</span>
+                          </button>
+                          <button
+                            onClick={() => handleDeleteNote(note.id)}
+                            className="text-oatgray hover:text-cupred p-1 shrink-0"
+                            title="刪除筆記"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* TAB 3: Download Comparison Video & Friend Collaboration */}
+              {activeTab === 'share' && (
+                <div className="space-y-2.5">
+                  <button
+                    onClick={() => setShowExportModal(true)}
+                    className="btn-butter w-full py-3 text-sm font-extrabold flex items-center justify-center gap-2"
+                  >
+                    <Download className="w-4 h-4" />
+                    {activeSong.sourceMode === 'local'
+                      ? '合成並下載上下對比影片 (MP4)'
+                      : '開啟純淨模式（搭配 iPhone 螢幕錄影）'}
+                  </button>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      onClick={() => setShowShareModal(true)}
+                      className="btn-bobo py-2.5 text-xs font-extrabold flex items-center justify-center gap-1.5"
+                    >
+                      <Share2 className="w-3.5 h-3.5 text-caramel" />
+                      分享歌單＆筆記
+                    </button>
+                    <button
+                      onClick={() => setCleanMode(true)}
+                      className="btn-bobo py-2.5 text-xs font-extrabold flex items-center justify-center gap-1.5"
+                    >
+                      <Video className="w-3.5 h-3.5 text-navy" />
+                      純淨錄影模式
+                    </button>
+                  </div>
+
+                  <div className="p-3 rounded-2xl bg-card2 text-[11px] text-cocoa leading-relaxed space-y-1">
+                    <div className="font-extrabold text-ink">👥 怎麼跟舞伴一起用？</div>
+                    <div>1. 傳「分享歌單」給團員，大家免安裝打開就是同一首 MV＋筆記。</div>
+                    <div>2. 把舞伴傳來的練舞片放上方、自己跳的放下方，就能做<strong>雙人團舞對齊</strong>並合成 MP4！</div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Subtle Footer */}
+            <footer className="flex items-center justify-between px-2 pt-1 text-[11px] text-oatgray font-bold">
+              <button
+                onClick={() => setShowLibraryModal(true)}
+                className="flex items-center gap-1 hover:text-ink"
+              >
+                <Music className="w-3.5 h-3.5" />
+                共 {workspace.songs.length} 首曲目
+              </button>
+              <button
+                onClick={() => setShowSyncModal(true)}
+                className="flex items-center gap-1 hover:text-ink"
+              >
+                <RefreshCw className="w-3 h-3" />
+                {vaultSeal
+                  ? syncStatus === 'synced'
+                    ? `雲端已同步 ${vaultSeal}`
+                    : syncStatus === 'pending'
+                      ? '待同步（已存本機）'
+                      : '雲端同步就緒'
+                  : '啟用跨瀏覽器同步'}
+              </button>
+            </footer>
+          </div>
+        )}
+      </div>
+
+      {/* Modals */}
+      <ExportModal
+        open={showExportModal}
+        onClose={() => setShowExportModal(false)}
+        sourceMode={activeSong.sourceMode}
+        localMvUrl={localMvUrl}
+        practiceUrl={practiceUrl}
+        mvDuration={mvDuration}
+        currentMvTime={mvTime}
+        layout={layout}
+        fitMode={activeSong.fitMode}
+        splitRatio={activeSong.splitRatio}
+        offsetSec={activeSong.offsetSec}
+        speed={effectiveSpeed}
+        loopA={activeSong.loopA}
+        loopB={activeSong.loopB}
+        mirrorTop={activeSong.mirrorTop}
+        mirrorBottom={activeSong.mirrorBottom}
+        audioMode={activeSong.audioMode}
+        songTitle={activeSong.title}
+        showGrid={activeSong.showGrid}
+        onEnterCleanMode={() => setCleanMode(true)}
+        onSwitchToLocalMode={() => {
+          updateActiveSong({ sourceMode: 'local' });
+          mvInputRef.current?.click();
+        }}
+      />
+
+      <ShareSongModal
+        open={showShareModal}
+        onClose={() => setShowShareModal(false)}
+        song={activeSong}
+      />
+
+      <CloudSyncModal
+        open={showSyncModal}
+        onClose={() => setShowSyncModal(false)}
+        workspace={workspace}
+        vaultSeal={vaultSeal}
+        syncStatus={syncStatus}
+        onVaultBound={(key, seal, remote) => {
+          setVaultKey(key);
+          setVaultSeal(seal);
+          if (remote) {
+            const merged = mergeWorkspaces(workspaceRef.current, remote);
+            setWorkspace(merged);
+            saveLocalWorkspace(merged);
+            if (!merged.isUneditedDefault && merged.updatedAt > remote.updatedAt) {
+              void pushWorkspaceToCloud(key, merged).then((ok) =>
+                setSyncStatus(ok ? 'synced' : 'pending')
+              );
+            } else {
+              setSyncStatus('synced');
+            }
+          } else if (!workspaceRef.current.isUneditedDefault) {
+            void pushWorkspaceToCloud(key, workspaceRef.current).then((ok) =>
+              setSyncStatus(ok ? 'synced' : 'pending')
+            );
+          } else {
+            setSyncStatus('synced');
+          }
+        }}
+        onVaultUnbound={() => {
+          setVaultKey(null);
+          setVaultSeal(null);
+          setSyncStatus('idle');
+        }}
+        onManualSyncNow={async () => {
+          await syncWithCloudNow();
+          showToast('🔄 雲端同步檢查完成！');
+        }}
+        onRestoreWorkspace={(ws, label) => {
+          const restored: DanceWorkspaceState = {
+            ...ws,
+            updatedAt: Date.now(),
+            isUneditedDefault: false,
+          };
+          commitWorkspace(() => restored);
+          showToast(`🛟 已從「${label}」成功還原 ${ws.songs.length} 首曲目！`);
+        }}
+      />
+
+      <SongLibraryModal
+        open={showLibraryModal}
+        onClose={() => setShowLibraryModal(false)}
+        songs={workspace.songs}
+        activeSongId={activeSong.id}
+        onSelectSong={(id) => {
+          setIsPlaying(false);
+          commitWorkspace((prev) => ({ ...prev, activeSongId: id }));
+        }}
+        onCreateSong={handleCreateSong}
+        onDeleteSong={handleDeleteSong}
+      />
+    </div>
+  );
+}
