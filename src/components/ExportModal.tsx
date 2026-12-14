@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download, Film, Share2, Square, Video, X } from 'lucide-react';
-import { AudioMode, FitMode, LayoutMode, SourceMode } from '../types/dance';
+import { AudioMode, FitMode, LayoutMode, SourceMode, VideoCrop } from '../types/dance';
 import {
   ExportComparisonHandle,
   shareOrDownloadVideo,
@@ -27,6 +27,8 @@ interface ExportModalProps {
   loopB: number | null;
   mirrorTop: boolean;
   mirrorBottom: boolean;
+  topCrop: VideoCrop;
+  bottomCrop: VideoCrop;
   audioMode: AudioMode;
   songTitle: string;
   showGrid: boolean;
@@ -53,6 +55,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   loopB,
   mirrorTop,
   mirrorBottom,
+  topCrop,
+  bottomCrop,
   audioMode,
   songTitle,
   showGrid,
@@ -132,6 +136,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       endMvSec,
       mirrorTop,
       mirrorBottom,
+      topCrop,
+      bottomCrop,
       audioMode: exportAudio,
       songTitle,
       showGrid: includeGrid,

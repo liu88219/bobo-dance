@@ -1,4 +1,4 @@
-import { AudioMode, FitMode, LayoutMode } from '../types/dance';
+import { AudioMode, DEFAULT_CROP, FitMode, LayoutMode, VideoCrop } from '../types/dance';
 import { computeSyncedPracticeTime } from '../utils/youtube';
 
 export interface ExportComparisonOptions {
@@ -15,6 +15,8 @@ export interface ExportComparisonOptions {
   endMvSec: number;
   mirrorTop: boolean;
   mirrorBottom: boolean;
+  topCrop: VideoCrop;
+  bottomCrop: VideoCrop;
   audioMode: AudioMode;
   songTitle: string;
   showGrid: boolean;
@@ -35,7 +37,8 @@ function drawVideoToRect(
   w: number,
   h: number,
   fitMode: FitMode,
-  mirror: boolean
+  mirror: boolean,
+  crop: VideoCrop = DEFAULT_CROP
 ) {
   const vw = video.videoWidth || 16;
   const vh = video.videoHeight || 9;
@@ -46,8 +49,6 @@ function drawVideoToRect(
   let sy = 0;
   let sw = vw;
   let sh = vh;
-  let dx = x;
-  let dy = y;
   let dw = w;
   let dh = h;
 
@@ -62,25 +63,27 @@ function drawVideoToRect(
   } else {
     if (videoRatio > boxRatio) {
       dh = w / videoRatio;
-      dy = y + (h - dh) / 2;
     } else {
       dw = h * videoRatio;
-      dx = x + (w - dw) / 2;
     }
   }
+
+  const zoom = Math.max(1, Math.min(3, crop?.zoom || 1));
+  const panPxX = ((crop?.panX || 0) / 100) * w;
+  const panPxY = ((crop?.panY || 0) / 100) * h;
 
   ctx.save();
   ctx.beginPath();
   ctx.rect(x, y, w, h);
   ctx.clip();
 
+  // Match CSS outer translate(panX%, panY%) scale(zoom) + inner scaleX(-1)
+  ctx.translate(x + w / 2 + panPxX, y + h / 2 + panPxY);
+  ctx.scale(zoom, zoom);
   if (mirror) {
-    ctx.translate(x + w, y);
     ctx.scale(-1, 1);
-    ctx.drawImage(video, sx, sy, sw, sh, x + w - (dx + dw), dy - y, dw, dh);
-  } else {
-    ctx.drawImage(video, sx, sy, sw, sh, dx, dy, dw, dh);
   }
+  ctx.drawImage(video, sx, sy, sw, sh, -dw / 2, -dh / 2, dw, dh);
   ctx.restore();
 }
 
@@ -354,10 +357,30 @@ export function startComparisonExport(options: ExportComparisonOptions): ExportC
           const botY = topH + gap;
           const botH = usableH - botY;
 
-          drawVideoToRect(ctx, mvVid, 0, 0, canvas.width, topH, options.fitMode, options.mirrorTop);
+          drawVideoToRect(
+            ctx,
+            mvVid,
+            0,
+            0,
+            canvas.width,
+            topH,
+            options.fitMode,
+            options.mirrorTop,
+            options.topCrop
+          );
           if (options.showGrid) drawGridOverlay(ctx, 0, 0, canvas.width, topH, 'rgba(242,202,98,0.4)');
 
-          drawVideoToRect(ctx, prVid, 0, botY, canvas.width, botH, options.fitMode, options.mirrorBottom);
+          drawVideoToRect(
+            ctx,
+            prVid,
+            0,
+            botY,
+            canvas.width,
+            botH,
+            options.fitMode,
+            options.mirrorBottom,
+            options.bottomCrop
+          );
           if (options.showGrid) drawGridOverlay(ctx, 0, botY, canvas.width, botH, 'rgba(196,142,99,0.4)');
 
           // Corner pills
@@ -382,10 +405,30 @@ export function startComparisonExport(options: ExportComparisonOptions): ExportC
           const rightX = leftW + gap;
           const rightW = canvas.width - rightX;
 
-          drawVideoToRect(ctx, mvVid, 0, 0, leftW, usableH, options.fitMode, options.mirrorTop);
+          drawVideoToRect(
+            ctx,
+            mvVid,
+            0,
+            0,
+            leftW,
+            usableH,
+            options.fitMode,
+            options.mirrorTop,
+            options.topCrop
+          );
           if (options.showGrid) drawGridOverlay(ctx, 0, 0, leftW, usableH, 'rgba(242,202,98,0.4)');
 
-          drawVideoToRect(ctx, prVid, rightX, 0, rightW, usableH, options.fitMode, options.mirrorBottom);
+          drawVideoToRect(
+            ctx,
+            prVid,
+            rightX,
+            0,
+            rightW,
+            usableH,
+            options.fitMode,
+            options.mirrorBottom,
+            options.bottomCrop
+          );
           if (options.showGrid) drawGridOverlay(ctx, rightX, 0, rightW, usableH, 'rgba(196,142,99,0.4)');
 
           ctx.fillStyle = 'rgba(242, 202, 98, 0.92)';

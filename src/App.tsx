@@ -6,6 +6,7 @@ import {
   ChevronUp,
   Cloud,
   Columns2,
+  Crop,
   Download,
   FlipHorizontal2,
   Grid3X3,
@@ -37,13 +38,18 @@ import {
   AudioMode,
   DanceNote,
   DanceWorkspaceState,
+  DEFAULT_CROP,
   LayoutMode,
+  RECORDED_SPEED_OPTIONS,
   SongPreset,
   SPEED_OPTIONS,
+  VideoCrop,
   YT_SPEED_BUTTONS,
 } from './types/dance';
 import {
+  clampCrop,
   clampSpeed,
+  computeNormalizedPracticeRate,
   computeOffsetFromAnchors,
   computeSyncedPracticeTime,
   extractYouTubeId,
@@ -71,6 +77,7 @@ import { ExportModal } from './components/ExportModal';
 import { ShareSongModal } from './components/ShareSongModal';
 import { CloudSyncModal } from './components/CloudSyncModal';
 import { SongLibraryModal } from './components/SongLibraryModal';
+import { CropGestureOverlay } from './components/CropGestureOverlay';
 import {
   clearAllCachedVideos,
   deleteCachedVideosForSong,
@@ -152,6 +159,8 @@ export default function App() {
   const [noteInput, setNoteInput] = useState<string>('');
   const [bannerToast, setBannerToast] = useState<string>('');
   const [showStageTools, setShowStageTools] = useState<boolean>(false);
+  const [cropEditMode, setCropEditMode] = useState<boolean>(false);
+  const [cropTarget, setCropTarget] = useState<'top' | 'bottom'>('bottom');
 
   // ---------- Cloud Sync State ----------
   const savedVault = useMemo(() => getSavedVaultInfo(), []);
@@ -305,7 +314,10 @@ export default function App() {
           speed: shared.speed || 1,
           mvSpeed: shared.mvSpeed,
           practiceSpeed: shared.practiceSpeed,
+          practiceRecordedSpeed: shared.practiceRecordedSpeed,
           syncSpeeds: shared.syncSpeeds,
+          topCrop: shared.topCrop,
+          bottomCrop: shared.bottomCrop,
           loopA: shared.loopA,
           loopB: shared.loopB,
           loopEnabled: shared.loopEnabled,
@@ -585,7 +597,9 @@ export default function App() {
                 if (dur > 0) setMvDuration(dur);
                 const actualYtRate = evt.target.getPlaybackRate?.() || effMvSpeedRef.current;
                 const s = activeSongRef.current;
-                const desiredPrRate = s.syncSpeeds ? actualYtRate : effPrSpeedRef.current;
+                const desiredPrRate = s.syncSpeeds
+                  ? computeNormalizedPracticeRate(actualYtRate, s.practiceRecordedSpeed)
+                  : effPrSpeedRef.current;
                 if (pr) {
                   pr.playbackRate = desiredPrRate;
                   const nowMv = evt.target.getCurrentTime?.() || 0;
@@ -614,8 +628,12 @@ export default function App() {
             onPlaybackRateChange: (evt) => {
               if (cancelled) return;
               // Only sync practice rate to YouTube if user kept "syncSpeeds" enabled!
-              if (activeSongRef.current.syncSpeeds && practiceRef.current && evt.data > 0) {
-                practiceRef.current.playbackRate = evt.data;
+              const s = activeSongRef.current;
+              if (s.syncSpeeds && practiceRef.current && evt.data > 0) {
+                practiceRef.current.playbackRate = computeNormalizedPracticeRate(
+                  evt.data,
+                  s.practiceRecordedSpeed
+                );
               }
             },
             onError: (evt) => {
@@ -971,15 +989,33 @@ export default function App() {
     showToast(`📍 已設下方我的起點為 ${formatTimecode(cur)}`);
   }, [practiceTime, updateActiveSong, showToast]);
 
-  // ---------- Speed Controls (Practice video ALWAYS unlocked & adjustable!) ----------
+  // ---------- Speed Controls (Recorded-Speed Auto-Normalizer + Always-Unlocked Manual Control!) ----------
+  const handleSelectRecordedSpeed = useCallback(
+    (recordedRate: number) => {
+      const normalizedPrSpeed = computeNormalizedPracticeRate(effectiveMvSpeed, recordedRate);
+      updateActiveSong({
+        practiceRecordedSpeed: recordedRate,
+        practiceSpeed: normalizedPrSpeed,
+        syncSpeeds: true,
+      });
+      if (recordedRate < 1) {
+        showToast(
+          `✨ 原本 ${recordedRate}x 拍的影片 ➜ 已自動調為 ${normalizedPrSpeed}x，直接跟 MV (${effectiveMvSpeed}x) 完美合拍！`
+        );
+      } else {
+        showToast(`✓ 已設回原速拍攝（1x），我的影片速度同步為 ${normalizedPrSpeed}x`);
+      }
+    },
+    [effectiveMvSpeed, updateActiveSong, showToast]
+  );
+
   const handleSelectPracticeSpeed = useCallback(
     (rawRate: number) => {
       const rate = clampSpeed(rawRate);
-      if (activeSong.syncSpeeds) {
+      if (activeSong.syncSpeeds && activeSong.practiceRecordedSpeed === 1) {
         if (activeSong.sourceMode === 'local') {
           updateActiveSong({ practiceSpeed: rate, mvSpeed: rate });
         } else {
-          // In YouTube mode: if YT supports this exact speed, update both; otherwise keep YT on its supported rate & let Practice run freely!
           const ytSupports = ytAvailableRates.some((r) => Math.abs(r - rate) < 0.001);
           if (ytSupports) {
             updateActiveSong({ practiceSpeed: rate, mvSpeed: rate });
@@ -991,11 +1027,12 @@ export default function App() {
           }
         }
       } else {
-        updateActiveSong({ practiceSpeed: rate });
+        updateActiveSong({ practiceSpeed: rate, syncSpeeds: false });
       }
     },
     [
       activeSong.syncSpeeds,
+      activeSong.practiceRecordedSpeed,
       activeSong.sourceMode,
       ytAvailableRates,
       effectiveMvSpeed,
@@ -1008,12 +1045,27 @@ export default function App() {
     (rawRate: number) => {
       const rate = resolveEffectiveRate(rawRate, activeSong.sourceMode, ytAvailableRates);
       if (activeSong.syncSpeeds) {
-        updateActiveSong({ mvSpeed: rate, practiceSpeed: rate });
+        const autoPr = computeNormalizedPracticeRate(rate, activeSong.practiceRecordedSpeed);
+        updateActiveSong({ mvSpeed: rate, practiceSpeed: autoPr });
       } else {
         updateActiveSong({ mvSpeed: rate });
       }
     },
-    [activeSong.sourceMode, activeSong.syncSpeeds, ytAvailableRates, updateActiveSong]
+    [
+      activeSong.sourceMode,
+      activeSong.syncSpeeds,
+      activeSong.practiceRecordedSpeed,
+      ytAvailableRates,
+      updateActiveSong,
+    ]
+  );
+
+  const handleUpdateCrop = useCallback(
+    (side: 'top' | 'bottom', nextCrop: VideoCrop) => {
+      const clamped = clampCrop(nextCrop);
+      updateActiveSong(side === 'top' ? { topCrop: clamped } : { bottomCrop: clamped });
+    },
+    [updateActiveSong]
   );
 
   // ---------- File Pickers & YouTube Loader ----------
@@ -1378,29 +1430,37 @@ export default function App() {
 
               {activeSong.sourceMode === 'local' ? (
                 localMvUrl ? (
-                  <video
-                    ref={localMvRef}
-                    src={localMvUrl}
-                    playsInline
-                    preload="auto"
-                    onLoadedMetadata={(e) => {
-                      const v = e.currentTarget;
-                      setMvDuration(v.duration || 0);
-                      v.playbackRate = effectiveMvSpeed;
-                      if (activeSong.mvStartSec > 0 && activeSong.mvStartSec < (v.duration || 0)) {
-                        v.currentTime = activeSong.mvStartSec;
-                        setMvTime(activeSong.mvStartSec);
-                      }
-                      applyAudioSettings(activeSong.audioMode);
+                  <div
+                    className="w-full h-full flex items-center justify-center will-change-transform"
+                    style={{
+                      transform: `translate(${activeSong.topCrop.panX}%, ${activeSong.topCrop.panY}%) scale(${activeSong.topCrop.zoom})`,
+                      transformOrigin: 'center center',
                     }}
-                    onEnded={() => {
-                      setIsPlaying(false);
-                      practiceRef.current?.pause();
-                    }}
-                    className={`w-full h-full ${
-                      activeSong.fitMode === 'cover' ? 'object-cover' : 'object-contain'
-                    } ${activeSong.mirrorTop ? '-scale-x-100' : ''}`}
-                  />
+                  >
+                    <video
+                      ref={localMvRef}
+                      src={localMvUrl}
+                      playsInline
+                      preload="auto"
+                      onLoadedMetadata={(e) => {
+                        const v = e.currentTarget;
+                        setMvDuration(v.duration || 0);
+                        v.playbackRate = effectiveMvSpeed;
+                        if (activeSong.mvStartSec > 0 && activeSong.mvStartSec < (v.duration || 0)) {
+                          v.currentTime = activeSong.mvStartSec;
+                          setMvTime(activeSong.mvStartSec);
+                        }
+                        applyAudioSettings(activeSong.audioMode);
+                      }}
+                      onEnded={() => {
+                        setIsPlaying(false);
+                        practiceRef.current?.pause();
+                      }}
+                      className={`w-full h-full ${
+                        activeSong.fitMode === 'cover' ? 'object-cover' : 'object-contain'
+                      } ${activeSong.mirrorTop ? '-scale-x-100' : ''}`}
+                    />
+                  </div>
                 ) : (
                   <button
                     onClick={() => mvInputRef.current?.click()}
@@ -1433,9 +1493,17 @@ export default function App() {
                 </div>
               ) : activeSong.youtubeId ? (
                 <div
-                  ref={ytHostRef}
-                  className={`w-full h-full ${activeSong.mirrorTop ? '-scale-x-100' : ''}`}
-                />
+                  className="w-full h-full will-change-transform"
+                  style={{
+                    transform: `translate(${activeSong.topCrop.panX}%, ${activeSong.topCrop.panY}%) scale(${activeSong.topCrop.zoom})`,
+                    transformOrigin: 'center center',
+                  }}
+                >
+                  <div
+                    ref={ytHostRef}
+                    className={`w-full h-full ${activeSong.mirrorTop ? '-scale-x-100' : ''}`}
+                  />
+                </div>
               ) : (
                 <div className="flex flex-col items-center justify-center gap-2 p-4 text-center">
                   <div className="w-11 h-11 rounded-2xl bg-cupred/20 border-[1.5px] border-dashed border-cupred/70 flex items-center justify-center text-[#F5A8A2]">
@@ -1446,6 +1514,17 @@ export default function App() {
                     支援 Dance Practice、鏡像教學、Shorts
                   </div>
                 </div>
+              )}
+
+              {cropEditMode && !cleanMode && (localMvUrl || activeSong.youtubeId) && (
+                <CropGestureOverlay
+                  crop={activeSong.topCrop}
+                  selected={cropTarget === 'top'}
+                  accentColor="butter"
+                  label="上方 MV"
+                  onSelect={() => setCropTarget('top')}
+                  onChange={(next) => handleUpdateCrop('top', next)}
+                />
               )}
 
               {activeSong.showGrid && (
@@ -1503,31 +1582,39 @@ export default function App() {
               )}
 
               {practiceUrl ? (
-                <video
-                  ref={practiceRef}
-                  src={practiceUrl}
-                  playsInline
-                  muted={activeSong.audioMode === 'mv' || activeSong.audioMode === 'mute'}
-                  preload="auto"
-                  onLoadedMetadata={(e) => {
-                    const v = e.currentTarget;
-                    setPracticeDuration(v.duration || 0);
-                    v.playbackRate = effectivePracticeSpeed;
-                    applyAudioSettings(activeSong.audioMode);
-                    if (
-                      activeSong.practiceStartSec > 0 &&
-                      activeSong.practiceStartSec < (v.duration || 0)
-                    ) {
-                      v.currentTime = activeSong.practiceStartSec;
-                      setPracticeTime(activeSong.practiceStartSec);
-                    } else {
-                      syncPracticeToMvTime(getMasterTime(), false);
-                    }
+                <div
+                  className="w-full h-full flex items-center justify-center will-change-transform"
+                  style={{
+                    transform: `translate(${activeSong.bottomCrop.panX}%, ${activeSong.bottomCrop.panY}%) scale(${activeSong.bottomCrop.zoom})`,
+                    transformOrigin: 'center center',
                   }}
-                  className={`w-full h-full ${
-                    activeSong.fitMode === 'cover' ? 'object-cover' : 'object-contain'
-                  } ${activeSong.mirrorBottom ? '-scale-x-100' : ''}`}
-                />
+                >
+                  <video
+                    ref={practiceRef}
+                    src={practiceUrl}
+                    playsInline
+                    muted={activeSong.audioMode === 'mv' || activeSong.audioMode === 'mute'}
+                    preload="auto"
+                    onLoadedMetadata={(e) => {
+                      const v = e.currentTarget;
+                      setPracticeDuration(v.duration || 0);
+                      v.playbackRate = effectivePracticeSpeed;
+                      applyAudioSettings(activeSong.audioMode);
+                      if (
+                        activeSong.practiceStartSec > 0 &&
+                        activeSong.practiceStartSec < (v.duration || 0)
+                      ) {
+                        v.currentTime = activeSong.practiceStartSec;
+                        setPracticeTime(activeSong.practiceStartSec);
+                      } else {
+                        syncPracticeToMvTime(getMasterTime(), false);
+                      }
+                    }}
+                    className={`w-full h-full ${
+                      activeSong.fitMode === 'cover' ? 'object-cover' : 'object-contain'
+                    } ${activeSong.mirrorBottom ? '-scale-x-100' : ''}`}
+                  />
+                </div>
               ) : (
                 <button
                   onClick={() => practiceInputRef.current?.click()}
@@ -1545,6 +1632,17 @@ export default function App() {
                     自動保留在手機本機（重整不消失），絕不上傳雲端
                   </div>
                 </button>
+              )}
+
+              {cropEditMode && !cleanMode && practiceUrl && (
+                <CropGestureOverlay
+                  crop={activeSong.bottomCrop}
+                  selected={cropTarget === 'bottom'}
+                  accentColor="caramel"
+                  label="我的影片"
+                  onSelect={() => setCropTarget('bottom')}
+                  onChange={(next) => handleUpdateCrop('bottom', next)}
+                />
               )}
 
               {activeSong.showGrid && (
@@ -1607,6 +1705,20 @@ export default function App() {
                   {' ↔ '}我的 <span className="font-mono text-[#E3B48D]">{formatTimecode(activeSong.practiceStartSec, false)}</span>
                 </span>
                 <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    onClick={() => setCropEditMode((v) => !v)}
+                    className={`px-2 py-0.5 rounded-full font-bold flex items-center gap-1 ${
+                      cropEditMode ||
+                      activeSong.topCrop.zoom > 1 ||
+                      activeSong.bottomCrop.zoom > 1
+                        ? 'bg-butter text-ink'
+                        : 'bg-[#332B24] text-[#D6CEC2]'
+                    }`}
+                    title="局部放大並拖曳裁切畫面"
+                  >
+                    <Crop className="w-3 h-3" />
+                    {cropEditMode ? '完成裁切' : '裁切放大'}
+                  </button>
                   <button
                     onClick={() => updateActiveSong({ showGrid: !activeSong.showGrid })}
                     className={`px-2 py-0.5 rounded-full font-bold flex items-center gap-1 ${
@@ -1671,6 +1783,122 @@ export default function App() {
         {/* Playback Controls & Main Panels (Hidden in Clean Mode) */}
         {!cleanMode && (
           <div className="space-y-2.5">
+            {/* INTERACTIVE ZOOM & CROP PANEL (shown when 🔍 裁切放大 is active) */}
+            {cropEditMode && (() => {
+              const curCrop = cropTarget === 'top' ? activeSong.topCrop : activeSong.bottomCrop;
+              const maxPan = Math.min(100, Math.round((curCrop.zoom - 1) * 50 + 20));
+              return (
+                <div className="cream-card-soft px-3.5 py-3 space-y-2.5 border-butter bg-[#FDF9EE]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold text-ink flex items-center gap-1.5">
+                      <Crop className="w-3.5 h-3.5 text-caramel" />
+                      局部放大與移位裁切（可直接在影片上拖曳 / 雙指放大）
+                    </span>
+                    <button
+                      onClick={() => setCropEditMode(false)}
+                      className="px-2.5 py-1 rounded-xl bg-butter text-ink text-xs font-extrabold shrink-0"
+                    >
+                      ✓ 完成
+                    </button>
+                  </div>
+
+                  {/* Select Top MV or Bottom Practice */}
+                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-card2 text-xs font-extrabold">
+                    <button
+                      onClick={() => setCropTarget('top')}
+                      className={`py-1.5 rounded-xl transition ${
+                        cropTarget === 'top' ? 'bg-butter text-ink shadow-sm' : 'text-cocoa'
+                      }`}
+                    >
+                      🎵 上方 MV ({activeSong.topCrop.zoom.toFixed(1)}x)
+                    </button>
+                    <button
+                      onClick={() => setCropTarget('bottom')}
+                      className={`py-1.5 rounded-xl transition ${
+                        cropTarget === 'bottom' ? 'bg-caramel text-[#FFFDF9] shadow-sm' : 'text-cocoa'
+                      }`}
+                    >
+                      💃 我的影片 ({activeSong.bottomCrop.zoom.toFixed(1)}x)
+                    </button>
+                  </div>
+
+                  {/* Quick Zoom Pills */}
+                  <div className="grid grid-cols-5 gap-1">
+                    {[1, 1.3, 1.6, 2, 2.5].map((z) => {
+                      const active = Math.abs(curCrop.zoom - z) < 0.05;
+                      return (
+                        <button
+                          key={z}
+                          onClick={() => handleUpdateCrop(cropTarget, { ...curCrop, zoom: z })}
+                          className={`py-1.5 rounded-xl text-xs font-extrabold ${
+                            active ? 'bg-ink text-card' : 'bg-card border border-line text-cocoa'
+                          }`}
+                        >
+                          {z}x
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Fine Sliders */}
+                  <div className="space-y-1.5 text-[11px] font-bold text-cocoa">
+                    <div className="flex items-center gap-2">
+                      <span className="w-14 shrink-0">放大 {curCrop.zoom.toFixed(2)}x</span>
+                      <input
+                        type="range"
+                        min={1}
+                        max={3}
+                        step={0.05}
+                        value={curCrop.zoom}
+                        onChange={(e) =>
+                          handleUpdateCrop(cropTarget, { ...curCrop, zoom: Number(e.target.value) })
+                        }
+                        className="dance-range flex-1 h-2"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="w-14 shrink-0">左右 {Math.round(curCrop.panX)}%</span>
+                      <input
+                        type="range"
+                        min={-maxPan}
+                        max={maxPan}
+                        step={1}
+                        value={curCrop.panX}
+                        onChange={(e) =>
+                          handleUpdateCrop(cropTarget, { ...curCrop, panX: Number(e.target.value) })
+                        }
+                        className="dance-range flex-1 h-2"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="w-14 shrink-0">上下 {Math.round(curCrop.panY)}%</span>
+                      <input
+                        type="range"
+                        min={-maxPan}
+                        max={maxPan}
+                        step={1}
+                        value={curCrop.panY}
+                        onChange={(e) =>
+                          handleUpdateCrop(cropTarget, { ...curCrop, panY: Number(e.target.value) })
+                        }
+                        className="dance-range flex-1 h-2"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between pt-0.5">
+                    <button
+                      onClick={() => handleUpdateCrop(cropTarget, { ...DEFAULT_CROP })}
+                      className="text-xs font-bold text-oatgray hover:text-ink underline"
+                    >
+                      ↺ 重置這格構圖
+                    </button>
+                    <span className="text-[11px] text-oatgray">匯出 MP4 會自動套用裁切畫面</span>
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* 1. Unified Transport Bar */}
             <div className="cream-card-soft px-3.5 py-2.5 space-y-2">
               <div className="space-y-1">
@@ -1845,7 +2073,7 @@ export default function App() {
               )}
             </div>
 
-            {/* 3. ALWAYS-UNLOCKED PLAYBACK SPEED CARD (Practice Video Speed + MV Speed!) */}
+            {/* 3. ALWAYS-UNLOCKED PLAYBACK SPEED CARD (Recorded-Speed Auto-Normalizer + Practice Speed + MV Speed!) */}
             <div className="cream-card-soft px-3.5 py-2.5 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-extrabold text-ink">⚡ 播放速度調整</span>
@@ -1853,15 +2081,19 @@ export default function App() {
                   onClick={() => {
                     const nextSync = !activeSong.syncSpeeds;
                     if (nextSync) {
-                      const aligned = resolveEffectiveRate(
+                      const alignedMv = resolveEffectiveRate(
                         activeSong.mvSpeed,
                         activeSong.sourceMode,
                         ytAvailableRates
                       );
+                      const autoPr = computeNormalizedPracticeRate(
+                        alignedMv,
+                        activeSong.practiceRecordedSpeed
+                      );
                       updateActiveSong({
                         syncSpeeds: true,
-                        mvSpeed: aligned,
-                        practiceSpeed: aligned,
+                        mvSpeed: alignedMv,
+                        practiceSpeed: autoPr,
                       });
                     } else {
                       updateActiveSong({ syncSpeeds: false });
@@ -1876,7 +2108,7 @@ export default function App() {
                   {activeSong.syncSpeeds ? (
                     <>
                       <Link2 className="w-3 h-3 text-caramel" />
-                      兩邊同步變速
+                      自動換算同步
                     </>
                   ) : (
                     <>
@@ -1887,11 +2119,50 @@ export default function App() {
                 </button>
               </div>
 
+              {/* RECORDED-SPEED AUTO-NORMALIZER ("我原本是 0.8 / 0.85 / 0.9 拍的 ➜ 自動變 1x!") */}
+              <div className="p-2.5 rounded-2xl bg-[#FDF6E3] border border-[#EBD494] space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold text-ink">
+                    🎯 我這支練習片「原本是用幾倍速拍的」？
+                  </span>
+                </div>
+                <div className="grid grid-cols-7 gap-1">
+                  {RECORDED_SPEED_OPTIONS.map((rec) => {
+                    const active = Math.abs(activeSong.practiceRecordedSpeed - rec) < 0.005;
+                    return (
+                      <button
+                        key={rec}
+                        onClick={() => handleSelectRecordedSpeed(rec)}
+                        className={`py-1.5 rounded-xl text-[11px] font-extrabold transition ${
+                          active
+                            ? 'bg-caramel text-[#FFFDF9] shadow-sm'
+                            : 'bg-card border border-[#E6D6A8] text-cocoa hover:text-ink'
+                        }`}
+                      >
+                        {rec === 1 ? '原速' : `${rec}x`}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="text-[11px] font-bold text-cocoa">
+                  {activeSong.practiceRecordedSpeed < 1 ? (
+                    <span>
+                      ✨ 原本 <strong className="text-ink">{activeSong.practiceRecordedSpeed}x</strong> 拍 ➜ 自動以{' '}
+                      <strong className="font-mono text-caramel">{effectivePracticeSpeed}x</strong> 播放，直接對齊 MV（{effectiveMvSpeed}x）！
+                    </span>
+                  ) : (
+                    <span>
+                      若上課是用 0.8 / 0.85 / 0.9 慢速錄的，點上面對應數字就能<strong>免心算一鍵還原成 1x 同步</strong>！
+                    </span>
+                  )}
+                </div>
+              </div>
+
               {/* MY PRACTICE VIDEO SPEED (ALWAYS 100% ENABLED — NEVER GREYED OUT!) */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-extrabold text-caramel">
-                    💃 我的影片速度（隨時可調）
+                    💃 我的影片實際播放速度（0.25x ~ 2x）
                   </span>
                   <div className="flex items-center gap-1">
                     <button
@@ -1907,7 +2178,7 @@ export default function App() {
                     <button
                       onClick={() => handleSelectPracticeSpeed(effectivePracticeSpeed + 0.05)}
                       className="w-7 h-7 rounded-lg bg-card2 border border-line flex items-center justify-center text-ink"
-                      title="加快 0.05x（最高 1.5x）"
+                      title="加快 0.05x（最高 2x）"
                     >
                       <Plus className="w-3.5 h-3.5" />
                     </button>
@@ -2238,6 +2509,8 @@ export default function App() {
         loopB={activeSong.loopB}
         mirrorTop={activeSong.mirrorTop}
         mirrorBottom={activeSong.mirrorBottom}
+        topCrop={activeSong.topCrop}
+        bottomCrop={activeSong.bottomCrop}
         audioMode={activeSong.audioMode}
         songTitle={activeSong.title}
         showGrid={activeSong.showGrid}

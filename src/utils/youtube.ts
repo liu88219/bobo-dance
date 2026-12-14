@@ -162,8 +162,37 @@ export function computePracticeTime(
 }
 
 export function clampSpeed(rate: number): number {
-  const clamped = Math.max(0.25, Math.min(1.5, rate));
+  const clamped = Math.max(0.25, Math.min(2.0, rate));
   return Math.round(clamped * 100) / 100;
+}
+
+/**
+ * Given the MV's target playback speed and the original speed at which the practice video
+ * was filmed (e.g., 0.8, 0.85, 0.9 in dance class), compute the exact playbackRate for the
+ * practice video so it matches the MV tempo cleanly.
+ * Example: filmed at 0.8x, MV at 1.0x => 1.0 / 0.8 = 1.25x (normalized to 1x!)
+ * Example: filmed at 0.85x, MV at 1.0x => 1.0 / 0.85 = 1.18x!
+ * Example: filmed at 0.85x, MV at 0.75x => 0.75 / 0.85 = 0.88x!
+ */
+export function computeNormalizedPracticeRate(
+  mvSpeed: number,
+  practiceRecordedSpeed: number
+): number {
+  const safeMv = mvSpeed > 0 ? mvSpeed : 1;
+  const safeRec = practiceRecordedSpeed > 0 ? practiceRecordedSpeed : 1;
+  return clampSpeed(safeMv / safeRec);
+}
+
+export function clampCrop(crop: { zoom: number; panX: number; panY: number }): {
+  zoom: number;
+  panX: number;
+  panY: number;
+} {
+  const zoom = Math.round(Math.max(1, Math.min(3, crop.zoom || 1)) * 100) / 100;
+  const maxPan = Math.min(100, Math.round((zoom - 1) * 50 + 20));
+  const panX = Math.round(Math.max(-maxPan, Math.min(maxPan, crop.panX || 0)) * 10) / 10;
+  const panY = Math.round(Math.max(-maxPan, Math.min(maxPan, crop.panY || 0)) * 10) / 10;
+  return { zoom, panX, panY };
 }
 
 export function formatTimecode(sec: number, showCentiseconds = true): string {

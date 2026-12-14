@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  clampCrop,
   clampSpeed,
+  computeNormalizedPracticeRate,
   computeOffsetFromAnchors,
   computePracticeTime,
   computeSyncedPracticeTime,
@@ -29,8 +31,24 @@ describe('youtube & sync math helpers', () => {
     expect(resolveEffectiveRate(0.8, 'youtube')).toBe(0.75);
     expect(resolveEffectiveRate(0.9, 'youtube')).toBe(1);
     expect(clampSpeed(0.1)).toBe(0.25);
-    expect(clampSpeed(1.8)).toBe(1.5);
+    expect(clampSpeed(2.5)).toBe(2);
     expect(clampSpeed(0.85)).toBe(0.85);
+  });
+
+  it('auto-normalizes practice videos filmed at 0.5/0.75/0.8/0.85/0.9 back to MV speed', () => {
+    expect(computeNormalizedPracticeRate(1.0, 0.8)).toBe(1.25);
+    expect(computeNormalizedPracticeRate(1.0, 0.85)).toBe(1.18);
+    expect(computeNormalizedPracticeRate(1.0, 0.9)).toBe(1.11);
+    expect(computeNormalizedPracticeRate(1.0, 0.75)).toBe(1.33);
+    expect(computeNormalizedPracticeRate(1.0, 0.5)).toBe(2);
+    expect(computeNormalizedPracticeRate(0.75, 0.85)).toBe(0.88);
+    expect(computeNormalizedPracticeRate(1.0, 1.0)).toBe(1);
+  });
+
+  it('clamps zoom and pan crop bounds cleanly', () => {
+    expect(clampCrop({ zoom: 0.5, panX: 99, panY: -99 })).toEqual({ zoom: 1, panX: 20, panY: -20 });
+    expect(clampCrop({ zoom: 2.0, panX: 45, panY: -60 })).toEqual({ zoom: 2, panX: 45, panY: -60 });
+    expect(clampCrop({ zoom: 5.0, panX: 150, panY: 0 })).toEqual({ zoom: 3, panX: 100, panY: 0 });
   });
 
   it('computes anchor offset and clamped practice timestamps cleanly', () => {

@@ -1,5 +1,5 @@
 import LZString from 'lz-string';
-import { DanceWorkspaceState, SharedSongPayload, SongPreset } from '../types/dance';
+import { DanceWorkspaceState, DEFAULT_CROP, SharedSongPayload, SongPreset, VideoCrop } from '../types/dance';
 
 const LOCAL_STATE_KEY = 'bobodance_workspace_v1';
 const VAULT_PASSHASH_KEY = 'bobodance_vault_passhash_v1';
@@ -50,6 +50,16 @@ export function normalizeSongPreset(raw: Partial<SongPreset> & { id?: string }):
     typeof raw.practiceSpeed === 'number' && raw.practiceSpeed > 0
       ? raw.practiceSpeed
       : legacySpeed;
+  const practiceRecordedSpeed =
+    typeof raw.practiceRecordedSpeed === 'number' && raw.practiceRecordedSpeed > 0
+      ? raw.practiceRecordedSpeed
+      : 1;
+
+  const normalizeCrop = (c?: Partial<VideoCrop>): VideoCrop => ({
+    zoom: typeof c?.zoom === 'number' && Number.isFinite(c.zoom) ? Math.max(1, Math.min(3, c.zoom)) : 1,
+    panX: typeof c?.panX === 'number' && Number.isFinite(c.panX) ? c.panX : 0,
+    panY: typeof c?.panY === 'number' && Number.isFinite(c.panY) ? c.panY : 0,
+  });
 
   return {
     ...base,
@@ -61,7 +71,10 @@ export function normalizeSongPreset(raw: Partial<SongPreset> & { id?: string }):
     speed: practiceSpeed,
     mvSpeed,
     practiceSpeed,
+    practiceRecordedSpeed,
     syncSpeeds: typeof raw.syncSpeeds === 'boolean' ? raw.syncSpeeds : true,
+    topCrop: normalizeCrop(raw.topCrop),
+    bottomCrop: normalizeCrop(raw.bottomCrop),
     notes: Array.isArray(raw.notes) ? raw.notes : [],
   };
 }
@@ -79,7 +92,10 @@ export function createDefaultSong(id = 'song-default-1'): SongPreset {
     speed: 1,
     mvSpeed: 1,
     practiceSpeed: 1,
+    practiceRecordedSpeed: 1,
     syncSpeeds: true,
+    topCrop: { ...DEFAULT_CROP },
+    bottomCrop: { ...DEFAULT_CROP },
     loopA: null,
     loopB: null,
     loopEnabled: false,
@@ -590,7 +606,10 @@ export async function createSongShareLink(song: SongPreset): Promise<{
     speed: song.practiceSpeed,
     mvSpeed: song.mvSpeed,
     practiceSpeed: song.practiceSpeed,
+    practiceRecordedSpeed: song.practiceRecordedSpeed,
     syncSpeeds: song.syncSpeeds,
+    topCrop: song.topCrop,
+    bottomCrop: song.bottomCrop,
     loopA: song.loopA,
     loopB: song.loopB,
     loopEnabled: song.loopEnabled,

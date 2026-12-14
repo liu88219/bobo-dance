@@ -4,8 +4,20 @@ export type FitMode = 'contain' | 'cover';
 export type AudioMode = 'mv' | 'practice' | 'both' | 'mute';
 
 export const SPEED_OPTIONS = [0.5, 0.75, 0.8, 0.85, 0.9, 1] as const;
+export const RECORDED_SPEED_OPTIONS = [1, 0.95, 0.9, 0.85, 0.8, 0.75, 0.5] as const;
 export const YT_SPEED_BUTTONS = [0.5, 0.75, 1, 1.25] as const;
 export type SpeedOption = (typeof SPEED_OPTIONS)[number];
+
+export interface VideoCrop {
+  /** 1.0 ~ 3.0 magnification */
+  zoom: number;
+  /** Horizontal shift in percentage of viewport width (-100 ~ 100) */
+  panX: number;
+  /** Vertical shift in percentage of viewport height (-100 ~ 100) */
+  panY: number;
+}
+
+export const DEFAULT_CROP: VideoCrop = { zoom: 1, panX: 0, panY: 0 };
 
 export interface DanceNote {
   id: string;
@@ -20,21 +32,20 @@ export interface SongPreset {
   sourceMode: SourceMode;
   youtubeUrl: string;
   youtubeId: string;
-  /**
-   * Independent start points (in seconds) for each video where the matching beat begins.
-   * Backward-compatible with legacy `offsetSec` (= practiceStartSec - mvStartSec).
-   */
   mvStartSec: number;
   practiceStartSec: number;
-  /** Legacy field preserved for lossless backward compatibility */
   offsetSec: number;
-  /** Legacy field preserved for lossless backward compatibility */
   speed: number;
-  /** Independent playback speeds so user can ALWAYS adjust practice video speed (0.25x ~ 1.5x) */
   mvSpeed: number;
   practiceSpeed: number;
-  /** When true, selecting a common speed updates both MV & Practice together */
+  /**
+   * Speed at which the user originally filmed their practice video (e.g. 0.8, 0.85, 0.9 in dance class).
+   * When set to 0.85 and MV plays at 1.0x, practice automatically plays at 1.0 / 0.85 ≈ 1.18x!
+   */
+  practiceRecordedSpeed: number;
   syncSpeeds: boolean;
+  topCrop: VideoCrop;
+  bottomCrop: VideoCrop;
   loopA: number | null;
   loopB: number | null;
   loopEnabled: boolean;
@@ -70,7 +81,10 @@ export interface SharedSongPayload {
   speed: number;
   mvSpeed?: number;
   practiceSpeed?: number;
+  practiceRecordedSpeed?: number;
   syncSpeeds?: boolean;
+  topCrop?: VideoCrop;
+  bottomCrop?: VideoCrop;
   loopA: number | null;
   loopB: number | null;
   loopEnabled: boolean;
