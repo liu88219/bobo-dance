@@ -85,9 +85,16 @@ import {
   clearAllCachedVideos,
   deleteCachedVideosForSong,
   formatBytes,
+  getLowStorageMode,
   loadCachedVideo,
   saveCachedVideo,
+  setLowStorageMode,
 } from './services/videoCache';
+import {
+  shareOrDownloadVideo,
+  startStageRegionCapture,
+  TabCaptureHandle,
+} from './services/videoExporter';
 
 const FRAME_STEP_SEC = 1 / 30; // ~0.033s single-frame step
 
@@ -166,6 +173,8 @@ export default function App() {
   const [cropTarget, setCropTarget] = useState<'top' | 'bottom'>('bottom');
   const [mvBoundaryTab, setMvBoundaryTab] = useState<'start' | 'end'>('start');
   const [prBoundaryTab, setPrBoundaryTab] = useState<'start' | 'end'>('start');
+  const [lowStorageMode, setLowStorageModeState] = useState<boolean>(() => getLowStorageMode());
+  const [isTabCapturing, setIsTabCapturing] = useState<boolean>(false);
 
   // ---------- Cloud Sync State ----------
   const savedVault = useMemo(() => getSavedVaultInfo(), []);
@@ -182,6 +191,8 @@ export default function App() {
   const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
   const mvInputRef = useRef<HTMLInputElement | null>(null);
   const practiceInputRef = useRef<HTMLInputElement | null>(null);
+  const stageCaptureBoxRef = useRef<HTMLDivElement | null>(null);
+  const tabCaptureRef = useRef<TabCaptureHandle | null>(null);
 
   const iosDevice = useMemo(() => isIOSDevice(), []);
 
@@ -774,6 +785,10 @@ export default function App() {
           pr?.pause();
           setMvTime(curMv);
           if (pr) setPracticeTime(pr.currentTime || 0);
+          // If desktop Region Capture is active, automatically finish & download right at clip end!
+          if (tabCaptureRef.current) {
+            tabCaptureRef.current.stop();
+          }
           return;
         }
       }
@@ -1239,6 +1254,8 @@ export default function App() {
       void saveCachedVideo(targetSongId, 'mv', file).then((res) => {
         if (res.saved) {
           showToast(`🧸 已記住這支 MV（${formatBytes(res.sizeBytes)}），重整也會自動保留！`);
+        } else if (res.reason === 'low_storage_mode') {
+          showToast('🪶 省空間模式已啟用：本次直接播放，不佔用手機瀏覽器快取');
         } else if (res.reason === 'too_large') {
           showToast(
             `⚠️ MV 檔案 ${formatBytes(res.sizeBytes)} 超過 160MB 暫存上限，本次可正常播放，但重整需重選`
@@ -1273,6 +1290,8 @@ export default function App() {
               ? `🧸 已記住練舞片（${formatBytes(res.sizeBytes)}）並套用上次起點，重整不會消失！`
               : `🧸 已記住妳的練舞片（${formatBytes(res.sizeBytes)}），重整也會自動保留！`
           );
+        } else if (res.reason === 'low_storage_mode') {
+          showToast('🪶 省空間模式：本次直接播放，不額外複製影片佔手機空間');
         } else if (res.reason === 'too_large') {
           showToast(
             `⚠️ 影片 ${formatBytes(res.sizeBytes)} 超過 160MB 保護上限，本次可正常播放，但重整需重選`
@@ -1320,6 +1339,43 @@ export default function App() {
       youtubeId: id,
     });
   };
+
+  // Desktop Chrome/Edge zero-download YouTube + Practice dual-stage Region Capture
+  const handleStartTabRegionCapture = useCallback(async () => {
+    const el = stageCaptureBoxRef.current;
+    if (!el) return;
+    setShowExportModal(false);
+    setCropEditMode(false);
+    // Ensure loop is off during auto-stop recording if end time is set, or user can press stop anytime
+    try {
+      setIsTabCapturing(true);
+      const handle = await startStageRegionCapture(el, activeSong.title, () => {
+        // Start playing from exact configured start points right after capture locks on!
+        window.setTimeout(() => {
+          handlePlayFromStartPoints();
+        }, 200);
+      });
+      tabCaptureRef.current = handle;
+
+      const res = await handle.promise;
+      tabCaptureRef.current = null;
+      setIsTabCapturing(false);
+      pauseAll();
+      await shareOrDownloadVideo(res.blob, res.fileName, res.mimeType);
+      showToast(`🎉 免載 MV 並排對比影片已下載！（${res.fileName}）`);
+    } catch (err) {
+      tabCaptureRef.current = null;
+      setIsTabCapturing(false);
+      if (err instanceof Error && err.name !== 'NotAllowedError') {
+        showToast(`⚠️ ${err.message}`);
+      }
+    }
+  }, [activeSong.title, handlePlayFromStartPoints, pauseAll, showToast]);
+
+  const handleStopTabRegionCapture = useCallback(() => {
+    pauseAll();
+    tabCaptureRef.current?.stop();
+  }, [pauseAll]);
 
   // ---------- Dance Notes ----------
   const handleAddNote = (e: React.FormEvent) => {
@@ -1543,6 +1599,23 @@ export default function App() {
           </form>
         )}
 
+        {/* Live Desktop Tab Region Capture Banner (placed OUTSIDE stageCaptureBoxRef so it never appears in the recording!) */}
+        {isTabCapturing && (
+          <div className="px-3.5 py-2.5 rounded-2xl bg-[#FCECEB] border-[1.5px] border-cupred flex items-center justify-between gap-2 shadow-md">
+            <span className="text-xs font-extrabold text-cupred flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-full bg-cupred animate-pulse inline-block" />
+              正在免載 MV 錄製上下並排影片（
+              {effectiveEndMvSec !== null ? '播到結束時間自動下載' : '跳完按右邊停止下載'}）
+            </span>
+            <button
+              onClick={handleStopTabRegionCapture}
+              className="px-3 py-1.5 rounded-xl bg-cupred text-white text-xs font-extrabold shrink-0"
+            >
+              ⏹ 停止並下載
+            </button>
+          </div>
+        )}
+
         {/* DUAL VIDEO STAGE */}
         <section
           className={
@@ -1552,7 +1625,8 @@ export default function App() {
           }
         >
           <div
-            className={`flex gap-1.5 ${
+            ref={stageCaptureBoxRef}
+            className={`flex gap-1.5 bg-espresso rounded-2xl ${
               layout === 'vertical' ? 'flex-col' : 'flex-row'
             } ${
               cleanMode
@@ -1576,7 +1650,7 @@ export default function App() {
                 </span>
               </div>
 
-              {!cleanMode && (
+              {!cleanMode && !isTabCapturing && (
                 <div className="absolute top-2 right-2 z-20 flex items-center gap-1">
                   {activeSong.sourceMode === 'local' && (
                     <button
@@ -1755,7 +1829,7 @@ export default function App() {
                 </div>
               )}
 
-              {!cleanMode && (
+              {!cleanMode && !isTabCapturing && (
                 <div className="absolute top-2 right-2 z-20 flex items-center gap-1">
                   <button
                     onClick={() => practiceInputRef.current?.click()}
@@ -2898,6 +2972,7 @@ export default function App() {
         songTitle={activeSong.title}
         showGrid={activeSong.showGrid}
         onEnterCleanMode={() => setCleanMode(true)}
+        onStartTabRegionCapture={() => void handleStartTabRegionCapture()}
         onPickLocalMvFile={(file) => loadLocalMvFile(file, true)}
         onPickPracticeFile={(file) => loadPracticeFile(file)}
       />
@@ -2953,6 +3028,17 @@ export default function App() {
           };
           commitWorkspace(() => restored);
           showToast(`🛟 已從「${label}」成功還原 ${ws.songs.length} 首曲目！`);
+        }}
+        lowStorageMode={lowStorageMode}
+        onToggleLowStorageMode={async (enabled) => {
+          setLowStorageMode(enabled);
+          setLowStorageModeState(enabled);
+          if (enabled) {
+            await clearAllCachedVideos();
+            showToast('🪶 已開啟省空間模式並清除舊快取！影片不再重複佔用手機容量');
+          } else {
+            showToast('🧸 已關閉省空間模式：之後選的影片會自動保留在手機本機');
+          }
         }}
         onClearVideoCache={async () => {
           pauseAll();

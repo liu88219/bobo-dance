@@ -37,6 +37,8 @@ interface CloudSyncModalProps {
   onVaultUnbound: () => void;
   onManualSyncNow: () => Promise<void>;
   onRestoreWorkspace: (ws: DanceWorkspaceState, label: string) => void;
+  lowStorageMode: boolean;
+  onToggleLowStorageMode: (enabled: boolean) => Promise<void>;
   onClearVideoCache: () => Promise<void>;
 }
 
@@ -50,6 +52,8 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
   onVaultUnbound,
   onManualSyncNow,
   onRestoreWorkspace,
+  lowStorageMode,
+  onToggleLowStorageMode,
   onClearVideoCache,
 }) => {
   const [passcode, setPasscode] = useState('');
@@ -240,15 +244,32 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-1.5 text-xs font-extrabold text-cocoa">
               <HardDrive className="w-3.5 h-3.5" />
-              手機本機暫存影片（重整自動保留）
+              手機本機暫存影片管理
             </div>
             <span className="text-[11px] font-mono font-bold text-oatgray">
               {videoSummary.count} 支 · {formatBytes(videoSummary.totalBytes)}
             </span>
           </div>
-          <p className="text-[11px] text-oatgray leading-relaxed">
-            單支 ≤ 160MB 的練習片與本機 MV 會自動留在這支手機裡（絕不上傳雲端）。清除暫存只會釋放影片空間，不會刪掉妳的歌單與落差筆記。
-          </p>
+
+          <label className="flex items-center justify-between gap-2 p-2.5 rounded-2xl bg-[#FDF6E3] border border-[#EBD494] text-xs font-extrabold text-ink cursor-pointer">
+            <div>
+              <div>🪶 省空間模式（低容量手機推薦）</div>
+              <div className="text-[11px] font-normal text-cocoa mt-0.5">
+                開啟後不複製影片進瀏覽器快取，徹底省下手機空間
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={lowStorageMode}
+              onChange={async (e) => {
+                const next = e.target.checked;
+                await onToggleLowStorageMode(next);
+                if (next) setVideoSummary({ count: 0, totalBytes: 0, items: [] });
+              }}
+              className="w-5 h-5 accent-[#C48E63] shrink-0"
+            />
+          </label>
+
           <button
             disabled={videoSummary.count === 0}
             onClick={async () => {

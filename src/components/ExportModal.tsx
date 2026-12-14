@@ -1,8 +1,20 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Download, Film, Share2, Square, Upload, Video, Volume2, VolumeX, X } from 'lucide-react';
+import {
+  Download,
+  Film,
+  Monitor,
+  Share2,
+  Square,
+  Upload,
+  Video,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
 import { AudioMode, FitMode, LayoutMode, SourceMode, VideoCrop } from '../types/dance';
 import {
   ExportComparisonHandle,
+  isTabRegionCaptureSupported,
   shareOrDownloadVideo,
   startComparisonExport,
   startSoloPracticeExport,
@@ -43,6 +55,7 @@ interface ExportModalProps {
   songTitle: string;
   showGrid: boolean;
   onEnterCleanMode: () => void;
+  onStartTabRegionCapture: () => void;
   onPickLocalMvFile: (file: File) => void;
   onPickPracticeFile: (file: File) => void;
 }
@@ -75,9 +88,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   songTitle,
   showGrid,
   onEnterCleanMode,
+  onStartTabRegionCapture,
   onPickLocalMvFile,
   onPickPracticeFile,
 }) => {
+  const canTabCapture = isTabRegionCaptureSupported();
   const effectiveEndMvSec = computeEffectiveEndMvSec(
     mvStartSec,
     mvEndSec ?? loopB,
@@ -564,23 +579,51 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 </button>
               </div>
             ) : !localMvUrl ? (
-              /* ---------- TAB B-1: DUAL COMPARISON — Seamless 1-Tap MV File Add (No Mode Reset!) ---------- */
+              /* ---------- TAB B-1: DUAL COMPARISON — Desktop Zero-Download Capture OR iPhone Quick 20s MV Clip ---------- */
               <div className="space-y-3">
+                {canTabCapture && (
+                  <div className="p-3.5 rounded-2xl bg-[#FDF6E3] border border-[#EBD494] space-y-2">
+                    <div className="text-xs font-extrabold text-ink flex items-center gap-1.5">
+                      <Monitor className="w-4 h-4 text-caramel" />
+                      電腦版專屬：免下載 MV 一鍵直出！
+                    </div>
+                    <p className="text-[11px] text-cocoa leading-relaxed">
+                      自動只擷取上下兩個影片框（不含按鈕與網址列）＋ YouTube 音樂，播到妳設的結束時間就自動下載！
+                    </p>
+                    <button
+                      onClick={onStartTabRegionCapture}
+                      className="btn-butter w-full py-2.5 px-3 text-xs font-extrabold flex items-center justify-center gap-1.5"
+                    >
+                      <Monitor className="w-4 h-4" />
+                      🖥️ 免載 MV！一鍵錄製並排對比影片
+                    </button>
+                  </div>
+                )}
+
                 <div className="p-3.5 rounded-2xl bg-card2 border border-line text-xs text-cocoa leading-relaxed space-y-1.5">
                   <div className="font-extrabold text-ink">
-                    🎬 補選一次 MV 檔，就能直接合成上下對比 MP4！
+                    📱 iPhone 省空間最快法（不用下載整首 MV！）
                   </div>
                   <p>
-                    妳剛剛在 YouTube 模式調好的<strong>起點、結束時間、倍速與放大裁切會全部自動保留</strong>！而且這首歌只要選過一次 MV 檔，手機會自動記住，以後換新練習片就能一鍵直出 MP4。
+                    打開手機 YouTube App 只錄要練的<strong> 20 秒副歌</strong>（才約 8 MB），點下面選進來就能直接沿用全部起點、倍速與放大裁切合成 MP4，傳去 LINE 後刪掉就 0 空間！
                   </p>
+                  {!canTabCapture && (
+                    <p className="text-[11px] text-oatgray">
+                      💡 小提醒：用<strong>電腦 Chrome</strong> 開同一個網址，還能免載 MV 一鍵直出對比影片！
+                    </p>
+                  )}
                 </div>
 
                 <button
                   onClick={() => modalMvInputRef.current?.click()}
-                  className="btn-butter w-full py-3 px-4 text-sm font-extrabold flex items-center justify-center gap-2"
+                  className={
+                    canTabCapture
+                      ? 'btn-bobo w-full py-2.5 px-4 text-xs font-extrabold flex items-center justify-center gap-2'
+                      : 'btn-butter w-full py-3 px-4 text-sm font-extrabold flex items-center justify-center gap-2'
+                  }
                 >
                   <Upload className="w-4 h-4" />
-                  📂 補選 MV 影片檔 ➜ 直接合成對比 MP4
+                  📂 選 20 秒 MV 片段 ➜ 立即合成上下對比 MP4
                 </button>
 
                 <button
@@ -591,7 +634,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   className="btn-bobo w-full py-2.5 text-xs font-bold flex items-center justify-center gap-1.5 text-cocoa"
                 >
                   <Video className="w-3.5 h-3.5" />
-                  或改用「純淨錄影模式」搭配螢幕錄影
+                  或改用「純淨錄影模式」搭配 iPhone 螢幕錄影
                 </button>
               </div>
             ) : (

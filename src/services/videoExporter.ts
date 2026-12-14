@@ -762,6 +762,131 @@ export function startSoloPracticeExport(options: ExportSoloPracticeOptions): Exp
   return { stopEarly, cancel, promise };
 }
 
+export function isTabRegionCaptureSupported(): boolean {
+  return (
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.mediaDevices) &&
+    typeof navigator.mediaDevices.getDisplayMedia === 'function' &&
+    typeof MediaRecorder !== 'undefined'
+  );
+}
+
+export interface TabCaptureHandle {
+  stop: () => void;
+  promise: Promise<{ blob: Blob; ext: 'mp4' | 'webm'; mimeType: string; fileName: string }>;
+}
+
+/**
+ * Desktop Chrome/Edge zero-download dual-video capture using getDisplayMedia({ preferCurrentTab: true })
+ * + Region Capture (CropTarget.fromElement) so YouTube + Practice Video + Tab Audio are recorded cleanly
+ * straight from the dual stage box without ever downloading the MV file!
+ */
+export async function startStageRegionCapture(
+  stageElement: HTMLElement,
+  songTitle: string,
+  onReadyToPlay: () => void
+): Promise<TabCaptureHandle> {
+  if (!isTabRegionCaptureSupported()) {
+    throw new Error('此瀏覽器不支援分頁直接擷取，請使用電腦版 Chrome / Edge');
+  }
+
+  const displayOpts = {
+    video: {
+      displaySurface: 'browser',
+      frameRate: { ideal: 30, max: 60 },
+    },
+    audio: true,
+    preferCurrentTab: true,
+    selfBrowserSurface: 'include',
+    surfaceSwitching: 'exclude',
+  } as DisplayMediaStreamOptions;
+
+  const stream = await navigator.mediaDevices.getDisplayMedia(displayOpts);
+  const [videoTrack] = stream.getVideoTracks();
+
+  // Apply Chrome Region Capture CropTarget to strictly crop ONLY the dual video stage box!
+  try {
+    const CropTargetApi = (
+      window as unknown as {
+        CropTarget?: { fromElement: (el: Element) => Promise<unknown> };
+      }
+    ).CropTarget;
+    const cropTrack = videoTrack as MediaStreamTrack & {
+      cropTo?: (target: unknown) => Promise<void>;
+    };
+    if (CropTargetApi && typeof CropTargetApi.fromElement === 'function' && typeof cropTrack.cropTo === 'function') {
+      const target = await CropTargetApi.fromElement(stageElement);
+      await cropTrack.cropTo(target);
+    }
+  } catch {
+    // Graceful fallback: still records current tab even if user picked another surface or cropTo unavailable
+  }
+
+  const { mimeType, ext } = pickBestRecorderMime();
+  const recorderOpts: MediaRecorderOptions = mimeType
+    ? { mimeType, videoBitsPerSecond: 4000000 }
+    : { videoBitsPerSecond: 4000000 };
+
+  const chunks: Blob[] = [];
+  const recorder = new MediaRecorder(stream, recorderOpts);
+  recorder.ondataavailable = (evt) => {
+    if (evt.data && evt.data.size > 0) chunks.push(evt.data);
+  };
+
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        // ignore
+      }
+    }
+    stream.getTracks().forEach((t) => t.stop());
+  };
+
+  // Stop cleanly if user clicks browser's native "Stop sharing" bar
+  videoTrack.addEventListener('ended', stop, { once: true });
+
+  const promise = new Promise<{
+    blob: Blob;
+    ext: 'mp4' | 'webm';
+    mimeType: string;
+    fileName: string;
+  }>((resolve, reject) => {
+    recorder.onstop = () => {
+      stream.getTracks().forEach((t) => t.stop());
+      const finalType =
+        mimeType || recorder.mimeType || (ext === 'mp4' ? 'video/mp4' : 'video/webm');
+      const blob = new Blob(chunks, { type: finalType });
+      if (blob.size === 0) {
+        reject(new Error('錄製檔案為空，請確認有勾選「分享此分頁」並播放影片'));
+        return;
+      }
+      const safeTitle = (songTitle || 'bobo-dance')
+        .replace(/[^\w\u4e00-\u9fff-]+/g, '_')
+        .slice(0, 32);
+      resolve({
+        blob,
+        ext,
+        mimeType: finalType,
+        fileName: `${safeTitle}_YouTube對比.${ext}`,
+      });
+    };
+    recorder.onerror = () => {
+      stream.getTracks().forEach((t) => t.stop());
+      reject(new Error('分頁擷取錄製時發生錯誤'));
+    };
+  });
+
+  recorder.start(250);
+  onReadyToPlay();
+
+  return { stop, promise };
+}
+
 /**
  * Trigger native iOS Share Sheet (Save Video to Photos / Send to LINE) when supported,
  * with automatic fallback to standard file download.

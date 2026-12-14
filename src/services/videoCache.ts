@@ -1,7 +1,25 @@
 const MEDIA_DB_NAME = 'BoboDanceMediaDB';
 const MEDIA_STORE = 'videos';
+const LOW_STORAGE_MODE_KEY = 'bobodance_low_storage_mode_v1';
 
 export const MAX_CACHED_VIDEO_BYTES = 160 * 1024 * 1024; // 160 MB safety limit for iOS Safari
+
+export function getLowStorageMode(): boolean {
+  try {
+    return localStorage.getItem(LOW_STORAGE_MODE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setLowStorageMode(enabled: boolean): void {
+  try {
+    if (enabled) localStorage.setItem(LOW_STORAGE_MODE_KEY, '1');
+    else localStorage.removeItem(LOW_STORAGE_MODE_KEY);
+  } catch {
+    // ignore
+  }
+}
 
 export type VideoSlot = 'mv' | 'practice';
 
@@ -31,7 +49,11 @@ export interface CachedVideoSummary {
 
 export type SaveCachedVideoResult =
   | { saved: true; sizeBytes: number }
-  | { saved: false; reason: 'too_large' | 'quota_exceeded' | 'unavailable'; sizeBytes: number };
+  | {
+      saved: false;
+      reason: 'low_storage_mode' | 'too_large' | 'quota_exceeded' | 'unavailable';
+      sizeBytes: number;
+    };
 
 export function makeVideoCacheKey(songId: string, slot: VideoSlot): string {
   return `${songId}:${slot}`;
@@ -106,6 +128,9 @@ export async function saveCachedVideo(
   slot: VideoSlot,
   file: File
 ): Promise<SaveCachedVideoResult> {
+  if (getLowStorageMode()) {
+    return { saved: false, reason: 'low_storage_mode', sizeBytes: file.size };
+  }
   if (file.size > MAX_CACHED_VIDEO_BYTES) {
     return { saved: false, reason: 'too_large', sizeBytes: file.size };
   }
