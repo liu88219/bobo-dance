@@ -1222,66 +1222,86 @@ export default function App() {
   );
 
   // ---------- File Pickers & YouTube Loader ----------
+  const loadLocalMvFile = useCallback(
+    (file: File, keepCurrentMode = false) => {
+      const url = URL.createObjectURL(file);
+      replaceLocalMvUrl(url);
+      setIsPlaying(false);
+      const targetSongId = activeSong.id;
+      updateActiveSong({
+        ...(keepCurrentMode ? {} : { sourceMode: 'local' }),
+        localMvFileName: file.name,
+        title:
+          activeSong.title === '我的練舞曲目'
+            ? file.name.replace(/\.[^.]+$/, '').slice(0, 28)
+            : activeSong.title,
+      });
+      void saveCachedVideo(targetSongId, 'mv', file).then((res) => {
+        if (res.saved) {
+          showToast(`🧸 已記住這支 MV（${formatBytes(res.sizeBytes)}），重整也會自動保留！`);
+        } else if (res.reason === 'too_large') {
+          showToast(
+            `⚠️ MV 檔案 ${formatBytes(res.sizeBytes)} 超過 160MB 暫存上限，本次可正常播放，但重整需重選`
+          );
+        } else if (res.reason === 'quota_exceeded') {
+          showToast('⚠️ 手機瀏覽器暫存空間不足，本次可正常播放；可至右上角 ☁️ 清除舊暫存影片');
+        }
+      });
+    },
+    [activeSong.id, activeSong.title, replaceLocalMvUrl, updateActiveSong, showToast]
+  );
+
+  const loadPracticeFile = useCallback(
+    (file: File) => {
+      const url = URL.createObjectURL(file);
+      replacePracticeUrl(url);
+      setIsPlaying(false);
+      const targetSongId = activeSong.id;
+
+      const matchedPrev =
+        activeSong.practiceFileName &&
+        activeSong.practiceFileName === file.name &&
+        (activeSong.mvStartSec > 0 || activeSong.practiceStartSec > 0);
+      if (!matchedPrev) {
+        updateActiveSong({ practiceFileName: file.name });
+      }
+
+      void saveCachedVideo(targetSongId, 'practice', file).then((res) => {
+        if (res.saved) {
+          showToast(
+            matchedPrev
+              ? `🧸 已記住練舞片（${formatBytes(res.sizeBytes)}）並套用上次起點，重整不會消失！`
+              : `🧸 已記住妳的練舞片（${formatBytes(res.sizeBytes)}），重整也會自動保留！`
+          );
+        } else if (res.reason === 'too_large') {
+          showToast(
+            `⚠️ 影片 ${formatBytes(res.sizeBytes)} 超過 160MB 保護上限，本次可正常播放，但重整需重選`
+          );
+        } else if (res.reason === 'quota_exceeded') {
+          showToast('⚠️ 手機瀏覽器暫存空間不足，本次可正常播放；可至右上角 ☁️ 清除舊暫存影片');
+        }
+      });
+    },
+    [
+      activeSong.id,
+      activeSong.practiceFileName,
+      activeSong.mvStartSec,
+      activeSong.practiceStartSec,
+      replacePracticeUrl,
+      updateActiveSong,
+      showToast,
+    ]
+  );
+
   const handlePickLocalMv = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const url = URL.createObjectURL(file);
-    replaceLocalMvUrl(url);
-    setIsPlaying(false);
-    const targetSongId = activeSong.id;
-    updateActiveSong({
-      sourceMode: 'local',
-      localMvFileName: file.name,
-      title:
-        activeSong.title === '我的練舞曲目'
-          ? file.name.replace(/\.[^.]+$/, '').slice(0, 28)
-          : activeSong.title,
-    });
-    void saveCachedVideo(targetSongId, 'mv', file).then((res) => {
-      if (res.saved) {
-        showToast(`🧸 已記住這支 MV（${formatBytes(res.sizeBytes)}），重整也會自動保留！`);
-      } else if (res.reason === 'too_large') {
-        showToast(
-          `⚠️ MV 檔案 ${formatBytes(res.sizeBytes)} 超過 160MB 暫存上限，本次可正常播放，但重整需重選`
-        );
-      } else if (res.reason === 'quota_exceeded') {
-        showToast('⚠️ 手機瀏覽器暫存空間不足，本次可正常播放；可至右上角 ☁️ 清除舊暫存影片');
-      }
-    });
+    if (file) loadLocalMvFile(file, false);
     e.target.value = '';
   };
 
   const handlePickPractice = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const url = URL.createObjectURL(file);
-    replacePracticeUrl(url);
-    setIsPlaying(false);
-    const targetSongId = activeSong.id;
-
-    const matchedPrev =
-      activeSong.practiceFileName &&
-      activeSong.practiceFileName === file.name &&
-      (activeSong.mvStartSec > 0 || activeSong.practiceStartSec > 0);
-    if (!matchedPrev) {
-      updateActiveSong({ practiceFileName: file.name });
-    }
-
-    void saveCachedVideo(targetSongId, 'practice', file).then((res) => {
-      if (res.saved) {
-        showToast(
-          matchedPrev
-            ? `🧸 已記住練舞片（${formatBytes(res.sizeBytes)}）並套用上次起點，重整不會消失！`
-            : `🧸 已記住妳的練舞片（${formatBytes(res.sizeBytes)}），重整也會自動保留！`
-        );
-      } else if (res.reason === 'too_large') {
-        showToast(
-          `⚠️ 影片 ${formatBytes(res.sizeBytes)} 超過 160MB 保護上限，本次可正常播放，但重整需重選`
-        );
-      } else if (res.reason === 'quota_exceeded') {
-        showToast('⚠️ 手機瀏覽器暫存空間不足，本次可正常播放；可至右上角 ☁️ 清除舊暫存影片');
-      }
-    });
+    if (file) loadPracticeFile(file);
     e.target.value = '';
   };
 
@@ -2790,9 +2810,7 @@ export default function App() {
                     className="btn-butter w-full py-3 text-sm font-extrabold flex items-center justify-center gap-2"
                   >
                     <Download className="w-4 h-4" />
-                    {activeSong.sourceMode === 'local'
-                      ? '合成並下載上下對比影片 (MP4)'
-                      : '開啟純淨模式（搭配 iPhone 螢幕錄影）'}
+                    匯出 MP4（我的調整版 ／ 上下對比片）
                   </button>
 
                   <div className="grid grid-cols-2 gap-2">
@@ -2858,6 +2876,7 @@ export default function App() {
         localMvUrl={localMvUrl}
         practiceUrl={practiceUrl}
         mvDuration={mvDuration}
+        practiceDuration={practiceDuration}
         currentMvTime={mvTime}
         layout={layout}
         fitMode={activeSong.fitMode}
@@ -2868,6 +2887,7 @@ export default function App() {
         practiceEndSec={activeSong.practiceEndSec}
         mvSpeed={effectiveMvSpeed}
         practiceSpeed={effectivePracticeSpeed}
+        practiceRecordedSpeed={activeSong.practiceRecordedSpeed}
         loopA={activeSong.loopA}
         loopB={activeSong.loopB}
         mirrorTop={activeSong.mirrorTop}
@@ -2878,10 +2898,8 @@ export default function App() {
         songTitle={activeSong.title}
         showGrid={activeSong.showGrid}
         onEnterCleanMode={() => setCleanMode(true)}
-        onSwitchToLocalMode={() => {
-          updateActiveSong({ sourceMode: 'local' });
-          mvInputRef.current?.click();
-        }}
+        onPickLocalMvFile={(file) => loadLocalMvFile(file, true)}
+        onPickPracticeFile={(file) => loadPracticeFile(file)}
       />
 
       <ShareSongModal

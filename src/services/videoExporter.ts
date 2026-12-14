@@ -23,6 +23,20 @@ export interface ExportComparisonOptions {
   onProgress?: (pct: number, currentSec: number, totalSec: number) => void;
 }
 
+export interface ExportSoloPracticeOptions {
+  practiceUrl: string;
+  fitMode: FitMode;
+  speed: number;
+  startSec: number;
+  endSec: number;
+  mirror: boolean;
+  crop: VideoCrop;
+  includeAudio: boolean;
+  songTitle: string;
+  showGrid: boolean;
+  onProgress?: (pct: number, currentSec: number, totalSec: number) => void;
+}
+
 export interface ExportComparisonHandle {
   stopEarly: () => void;
   cancel: () => void;
@@ -531,6 +545,213 @@ export function startComparisonExport(options: ExportComparisonOptions): ExportC
         .replace(/[^\w\u4e00-\u9fff-]+/g, '_')
         .slice(0, 32);
       const fileName = `${safeTitle}_${formatSpeedLabel(prRate)}_對比.${ext}`;
+
+      return { blob, ext, mimeType: blob.type || mimeType || 'video/mp4', fileName };
+    } finally {
+      cleanup();
+    }
+  })();
+
+  return { stopEarly, cancel, promise };
+}
+
+/**
+ * Synthesize ONLY the user's own practice video (applying restored speed e.g. 1.18x/1.25x,
+ * exact start-end clip trim, zoom/pan crop, mirror flip, and optional audio) into an MP4/WebM Blob.
+ * Works 100% independently of YouTube mode!
+ */
+export function startSoloPracticeExport(options: ExportSoloPracticeOptions): ExportComparisonHandle {
+  let cancelled = false;
+  let stopRequested = false;
+  let recorder: MediaRecorder | null = null;
+  let rafId = 0;
+
+  const stopEarly = () => {
+    stopRequested = true;
+  };
+
+  const cancel = () => {
+    cancelled = true;
+    stopRequested = true;
+    if (rafId) cancelAnimationFrame(rafId);
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const promise = (async () => {
+    if (typeof MediaRecorder === 'undefined') {
+      throw new Error('此瀏覽器不支援影片匯出，請改用 iOS Safari 最新版或桌面 Chrome');
+    }
+
+    const prVid = document.createElement('video');
+    prVid.src = options.practiceUrl;
+    prVid.playsInline = true;
+    prVid.preload = 'auto';
+    prVid.crossOrigin = 'anonymous';
+
+    const holder = document.createElement('div');
+    holder.style.cssText =
+      'position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0.01;pointer-events:none;';
+    holder.appendChild(prVid);
+    document.body.appendChild(holder);
+
+    let audioCtx: AudioContext | null = null;
+    const cleanup = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      try {
+        prVid.pause();
+        prVid.removeAttribute('src');
+        prVid.load();
+      } catch {
+        // ignore
+      }
+      if (holder.parentNode) holder.parentNode.removeChild(holder);
+      if (audioCtx) audioCtx.close().catch(() => {});
+    };
+
+    try {
+      const startSec = Math.max(0, options.startSec);
+      await waitLoadedAndSeek(prVid, startSec);
+      if (cancelled) throw new Error('已取消匯出');
+
+      const dur = Number.isFinite(prVid.duration) && prVid.duration > 0 ? prVid.duration : 30;
+      const endSec = Math.min(dur, Math.max(startSec + 0.5, options.endSec));
+      const totalSpan = Math.max(0.5, endSec - startSec);
+
+      // Match video's natural aspect ratio cleanly (portrait 720x1280, landscape 1280x720, or square 960x960)
+      const vw = prVid.videoWidth || 720;
+      const vh = prVid.videoHeight || 1280;
+      const ratio = vw / vh;
+      const canvas = document.createElement('canvas');
+      if (ratio < 0.85) {
+        canvas.width = 720;
+        canvas.height = 1280;
+      } else if (ratio > 1.15) {
+        canvas.width = 1280;
+        canvas.height = 720;
+      } else {
+        canvas.width = 960;
+        canvas.height = 960;
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('無法初始化匯出畫布');
+
+      const tracks: MediaStreamTrack[] = [];
+      const canvasStream = canvas.captureStream(30);
+      tracks.push(...canvasStream.getVideoTracks());
+
+      const AudioCtxClass =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+
+      // Preserve natural pitch when exporting with audio
+      const pEl = prVid as HTMLVideoElement & {
+        preservesPitch?: boolean;
+        webkitPreservesPitch?: boolean;
+      };
+      if ('preservesPitch' in pEl) pEl.preservesPitch = options.includeAudio;
+      if ('webkitPreservesPitch' in pEl) pEl.webkitPreservesPitch = options.includeAudio;
+
+      if (AudioCtxClass && options.includeAudio) {
+        try {
+          audioCtx = new AudioCtxClass();
+          if (audioCtx.state === 'suspended') await audioCtx.resume();
+          const dest = audioCtx.createMediaStreamDestination();
+          prVid.muted = false;
+          const srcPr = audioCtx.createMediaElementSource(prVid);
+          srcPr.connect(dest);
+          tracks.push(...dest.stream.getAudioTracks());
+        } catch {
+          prVid.muted = true;
+        }
+      } else {
+        prVid.muted = true;
+      }
+
+      const combinedStream = new MediaStream(tracks);
+      const { mimeType, ext } = pickBestRecorderMime();
+      const recorderOpts: MediaRecorderOptions = mimeType
+        ? { mimeType, videoBitsPerSecond: 3500000 }
+        : { videoBitsPerSecond: 3500000 };
+
+      const chunks: Blob[] = [];
+      recorder = new MediaRecorder(combinedStream, recorderOpts);
+      recorder.ondataavailable = (evt) => {
+        if (evt.data && evt.data.size > 0) chunks.push(evt.data);
+      };
+
+      const stoppedPromise = new Promise<Blob>((resolve, reject) => {
+        if (!recorder) return reject(new Error('錄製器初始化失敗'));
+        recorder.onstop = () => {
+          const finalType =
+            mimeType || recorder?.mimeType || (ext === 'mp4' ? 'video/mp4' : 'video/webm');
+          const blob = new Blob(chunks, { type: finalType });
+          if (blob.size === 0) {
+            reject(new Error('匯出檔案為空，請確認影片可正常播放後重試'));
+            return;
+          }
+          resolve(blob);
+        };
+        recorder.onerror = () => reject(new Error('影片合成過程中發生錯誤'));
+      });
+
+      const rate = Math.max(0.25, Math.min(2, options.speed || 1));
+      prVid.playbackRate = rate;
+
+      const drawFrame = () => {
+        ctx.fillStyle = '#1E1A17';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        drawVideoToRect(
+          ctx,
+          prVid,
+          0,
+          0,
+          canvas.width,
+          canvas.height,
+          options.fitMode,
+          options.mirror,
+          options.crop
+        );
+        if (options.showGrid) {
+          drawGridOverlay(ctx, 0, 0, canvas.width, canvas.height, 'rgba(196,142,99,0.45)');
+        }
+      };
+
+      drawFrame();
+      recorder.start(250);
+      await prVid.play();
+
+      const loop = () => {
+        if (cancelled) return;
+        drawFrame();
+
+        const elapsed = Math.max(0, prVid.currentTime - startSec);
+        const pct = Math.min(100, Math.round((elapsed / totalSpan) * 100));
+        options.onProgress?.(pct, elapsed, totalSpan);
+
+        if (stopRequested || prVid.ended || prVid.currentTime >= endSec - 0.04) {
+          prVid.pause();
+          if (recorder && recorder.state !== 'inactive') {
+            recorder.stop();
+          }
+          return;
+        }
+        rafId = requestAnimationFrame(loop);
+      };
+      rafId = requestAnimationFrame(loop);
+
+      const blob = await stoppedPromise;
+      if (cancelled) throw new Error('已取消匯出');
+
+      const safeTitle = (options.songTitle || 'bobo-dance')
+        .replace(/[^\w\u4e00-\u9fff-]+/g, '_')
+        .slice(0, 32);
+      const fileName = `${safeTitle}_${formatSpeedLabel(rate)}_我的練舞.${ext}`;
 
       return { blob, ext, mimeType: blob.type || mimeType || 'video/mp4', fileName };
     } finally {

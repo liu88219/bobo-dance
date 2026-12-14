@@ -1,12 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Download, Film, Share2, Square, Video, X } from 'lucide-react';
+import { Download, Film, Share2, Square, Upload, Video, Volume2, VolumeX, X } from 'lucide-react';
 import { AudioMode, FitMode, LayoutMode, SourceMode, VideoCrop } from '../types/dance';
 import {
   ExportComparisonHandle,
   shareOrDownloadVideo,
   startComparisonExport,
+  startSoloPracticeExport,
 } from '../services/videoExporter';
-import { computeEffectiveEndMvSec, formatSpeedLabel, formatTimecode } from '../utils/youtube';
+import {
+  computeEffectiveEndMvSec,
+  computeSyncedPracticeTime,
+  formatSpeedLabel,
+  formatTimecode,
+} from '../utils/youtube';
 
 interface ExportModalProps {
   open: boolean;
@@ -15,6 +21,7 @@ interface ExportModalProps {
   localMvUrl: string | null;
   practiceUrl: string | null;
   mvDuration: number;
+  practiceDuration: number;
   currentMvTime: number;
   layout: LayoutMode;
   fitMode: FitMode;
@@ -25,6 +32,7 @@ interface ExportModalProps {
   practiceEndSec: number | null;
   mvSpeed: number;
   practiceSpeed: number;
+  practiceRecordedSpeed: number;
   loopA: number | null;
   loopB: number | null;
   mirrorTop: boolean;
@@ -35,16 +43,17 @@ interface ExportModalProps {
   songTitle: string;
   showGrid: boolean;
   onEnterCleanMode: () => void;
-  onSwitchToLocalMode: () => void;
+  onPickLocalMvFile: (file: File) => void;
+  onPickPracticeFile: (file: File) => void;
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
   open,
   onClose,
-  sourceMode,
   localMvUrl,
   practiceUrl,
   mvDuration,
+  practiceDuration,
   currentMvTime,
   layout,
   fitMode,
@@ -55,6 +64,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   practiceEndSec,
   mvSpeed,
   practiceSpeed,
+  practiceRecordedSpeed,
   loopA,
   loopB,
   mirrorTop,
@@ -65,9 +75,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   songTitle,
   showGrid,
   onEnterCleanMode,
-  onSwitchToLocalMode,
+  onPickLocalMvFile,
+  onPickPracticeFile,
 }) => {
-  const effectiveEndSec = computeEffectiveEndMvSec(
+  const effectiveEndMvSec = computeEffectiveEndMvSec(
     mvStartSec,
     mvEndSec ?? loopB,
     practiceStartSec,
@@ -75,11 +86,38 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     mvSpeed,
     practiceSpeed
   );
-  const effectiveStartSec = mvStartSec > 0 ? mvStartSec : loopA ?? 0;
-  const hasClipRange = effectiveEndSec !== null && effectiveEndSec > effectiveStartSec + 0.5;
-  const [rangeMode, setRangeMode] = useState<'clip' | 'full'>(hasClipRange ? 'clip' : 'full');
+  const effectiveStartMvSec = mvStartSec > 0 ? mvStartSec : loopA ?? 0;
+  const hasDualClipRange =
+    effectiveEndMvSec !== null && effectiveEndMvSec > effectiveStartMvSec + 0.5;
+
+  // Compute solo practice video end bound (explicit practiceEndSec, or mapped from mvEndSec)
+  const soloEndSec: number | null = (() => {
+    if (practiceEndSec !== null && practiceEndSec > practiceStartSec + 0.4) {
+      return practiceEndSec;
+    }
+    if (effectiveEndMvSec !== null) {
+      const mapped = computeSyncedPracticeTime(
+        effectiveEndMvSec,
+        mvStartSec,
+        practiceStartSec,
+        mvSpeed,
+        practiceSpeed,
+        practiceDuration > 0 ? practiceDuration : undefined
+      );
+      if (mapped.targetSec > practiceStartSec + 0.4) {
+        return Math.round(mapped.targetSec * 100) / 100;
+      }
+    }
+    return null;
+  })();
+
+  const [exportKind, setExportKind] = useState<'solo' | 'dual'>(localMvUrl ? 'dual' : 'solo');
+  const [rangeMode, setRangeMode] = useState<'clip' | 'full'>(
+    hasDualClipRange || soloEndSec !== null ? 'clip' : 'full'
+  );
   const [exportAudio, setExportAudio] = useState<AudioMode>(audioMode);
-  const [includeGrid, setIncludeGrid] = useState(showGrid);
+  const [soloAudio, setSoloAudio] = useState<boolean>(true);
+  const [includeGrid, setIncludeGrid] = useState<boolean>(showGrid);
   const [status, setStatus] = useState<'idle' | 'recording' | 'done' | 'error'>('idle');
   const [progressPct, setProgressPct] = useState(0);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -94,10 +132,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [saveToast, setSaveToast] = useState('');
 
   const handleRef = useRef<ExportComparisonHandle | null>(null);
+  const modalMvInputRef = useRef<HTMLInputElement | null>(null);
+  const modalPrInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (open) {
-      setRangeMode(hasClipRange ? 'clip' : 'full');
+      setExportKind(localMvUrl ? 'dual' : 'solo');
+      setRangeMode(hasDualClipRange || soloEndSec !== null ? 'clip' : 'full');
       setExportAudio(audioMode);
       setIncludeGrid(showGrid);
       setSaveToast('');
@@ -115,9 +156,59 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   if (!open) return null;
 
-  const canSynthesize = sourceMode === 'local' && Boolean(localMvUrl) && Boolean(practiceUrl);
+  const handleStartSoloExport = async () => {
+    if (!practiceUrl) return;
+    setStatus('recording');
+    setProgressPct(0);
+    setErrorMsg('');
+    setSaveToast('');
 
-  const handleStartExport = async () => {
+    const startSec = Math.max(0, practiceStartSec);
+    const endSec =
+      rangeMode === 'clip' && soloEndSec !== null
+        ? soloEndSec
+        : practiceDuration > 0
+          ? practiceDuration
+          : startSec + 30;
+
+    const handle = startSoloPracticeExport({
+      practiceUrl,
+      fitMode,
+      speed: practiceSpeed,
+      startSec,
+      endSec,
+      mirror: mirrorBottom,
+      crop: bottomCrop,
+      includeAudio: soloAudio,
+      songTitle,
+      showGrid: includeGrid,
+      onProgress: (pct, cur, tot) => {
+        setProgressPct(pct);
+        setElapsedSec(cur);
+        setTotalSec(tot);
+      },
+    });
+    handleRef.current = handle;
+
+    try {
+      const res = await handle.promise;
+      const previewUrl = URL.createObjectURL(res.blob);
+      setResult({
+        blob: res.blob,
+        previewUrl,
+        fileName: res.fileName,
+        mimeType: res.mimeType,
+      });
+      setStatus('done');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '匯出失敗');
+      setStatus('error');
+    } finally {
+      handleRef.current = null;
+    }
+  };
+
+  const handleStartDualExport = async () => {
     if (!localMvUrl || !practiceUrl) return;
     setStatus('recording');
     setProgressPct(0);
@@ -125,12 +216,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     setSaveToast('');
 
     const startMvSec =
-      rangeMode === 'clip' && hasClipRange
-        ? effectiveStartSec
+      rangeMode === 'clip' && hasDualClipRange
+        ? effectiveStartMvSec
         : Math.max(0, mvStartSec > 0 ? mvStartSec : currentMvTime);
     const endMvSec =
-      rangeMode === 'clip' && hasClipRange && effectiveEndSec !== null
-        ? effectiveEndSec
+      rangeMode === 'clip' && hasDualClipRange && effectiveEndMvSec !== null
+        ? effectiveEndMvSec
         : mvDuration > 0
           ? mvDuration
           : startMvSec + 30;
@@ -180,10 +271,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     }
   };
 
-  const handleStopEarly = () => {
-    handleRef.current?.stopEarly();
-  };
-
   const handleSave = async (forceDownload = false) => {
     if (!result) return;
     if (forceDownload) {
@@ -199,22 +286,50 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     const mode = await shareOrDownloadVideo(result.blob, result.fileName, result.mimeType);
     setSaveToast(
       mode === 'shared'
-        ? '已開啟分享選單（可選「儲存影片」或直接傳給 LINE 舞伴）'
-        : '已下載對比影片檔！'
+        ? '已開啟分享選單（可點「儲存影片」進相簿，或直接傳 LINE 舞伴）'
+        : '已下載影片檔！'
     );
   };
 
   return (
     <div className="fixed inset-0 z-50 bg-ink/50 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4">
+      {/* Hidden quick pickers right inside modal */}
+      <input
+        ref={modalMvInputRef}
+        type="file"
+        accept="video/*"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) {
+            onPickLocalMvFile(f);
+            setExportKind('dual');
+          }
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={modalPrInputRef}
+        type="file"
+        accept="video/*"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onPickPracticeFile(f);
+          e.target.value = '';
+        }}
+      />
+
       <div className="w-full max-w-md bg-card border-[1.5px] border-line rounded-t-3xl sm:rounded-3xl p-5 space-y-4 max-h-[90vh] overflow-y-auto shadow-2xl">
+        {/* Header */}
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <div className="w-9 h-9 rounded-2xl bg-butter flex items-center justify-center text-ink">
               <Film className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-base font-extrabold text-ink">下載上下對比影片</h3>
-              <p className="text-xs text-oatgray">合成一支完整影片傳給舞伴一起看</p>
+              <h3 className="text-base font-extrabold text-ink">直接匯出 MP4 影片</h3>
+              <p className="text-xs text-oatgray">免螢幕錄影！完整保留速度、片段與放大裁切</p>
             </div>
           </div>
           <button
@@ -226,164 +341,17 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           </button>
         </div>
 
-        {/* Case 1: YouTube Mode — Honest explanation + 2 instant paths */}
-        {sourceMode === 'youtube' ? (
-          <div className="space-y-3">
-            <div className="p-3.5 rounded-2xl bg-card2 border border-line text-xs text-cocoa leading-relaxed space-y-1.5">
-              <p className="font-extrabold text-ink">💡 YouTube 網址模式匯出說明</p>
-              <p>
-                因瀏覽器跨網域安全規範，網頁無法直接擷取 YouTube 播放器內的畫面輸出檔案。
-                妳有兩種超簡單的做法可以分享給大家看：
-              </p>
-            </div>
-
+        {/* No practice video loaded yet */}
+        {!practiceUrl ? (
+          <div className="p-4 rounded-2xl bg-card2 border border-line text-center space-y-3">
+            <p className="text-sm font-extrabold text-ink">請先挑選妳的練舞影片</p>
+            <p className="text-xs text-oatgray">選好影片後，就能直接一鍵匯出調整好速度＆片段的 MP4！</p>
             <button
-              onClick={() => {
-                onClose();
-                onEnterCleanMode();
-              }}
-              className="btn-butter w-full py-3 px-4 text-sm font-extrabold flex items-center justify-center gap-2"
+              onClick={() => modalPrInputRef.current?.click()}
+              className="btn-butter px-4 py-2.5 text-xs font-extrabold inline-flex items-center gap-1.5"
             >
-              <Video className="w-4 h-4" />
-              方法 1：開啟「純淨錄影模式」＋ iPhone 螢幕錄影
-            </button>
-
-            <button
-              onClick={() => {
-                onClose();
-                onSwitchToLocalMode();
-              }}
-              className="btn-bobo w-full py-3 px-4 text-xs font-bold flex items-center justify-center gap-2"
-            >
-              <Download className="w-4 h-4" />
-              方法 2：改用「本機 MV 模式」直接一鍵合成下載 MP4
-            </button>
-          </div>
-        ) : !canSynthesize ? (
-          <div className="p-4 rounded-2xl bg-card2 border border-line text-center space-y-2">
-            <p className="text-sm font-bold text-ink">請先載入「上方本機 MV」與「下方練習影片」</p>
-            <p className="text-xs text-oatgray">兩支影片都就緒後，就能一鍵合成並排對比 MP4 下載！</p>
-          </div>
-        ) : status === 'idle' || status === 'error' ? (
-          <div className="space-y-3.5">
-            {status === 'error' && (
-              <div className="p-3 rounded-2xl bg-[#FCECEB] border border-[#ECC3C0] text-xs font-bold text-cupred">
-                ⚠️ {errorMsg}
-              </div>
-            )}
-
-            <div className="p-3.5 rounded-2xl bg-card2 space-y-2.5 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-cocoa font-bold">目前對齊設定</span>
-                <span className="font-mono font-extrabold text-ink">
-                  {layout === 'vertical' ? '上下 720×1280' : '左右 1280×720'} · MV{' '}
-                  {formatSpeedLabel(mvSpeed)} / 我的 {formatSpeedLabel(practiceSpeed)}
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-cocoa font-bold">片段區間 / 鏡像</span>
-                <span className="font-mono font-bold text-cocoa">
-                  {formatTimecode(effectiveStartSec, false)} ~{' '}
-                  {effectiveEndSec !== null ? formatTimecode(effectiveEndSec, false) : '結尾'} ·{' '}
-                  {mirrorTop ? 'MV鏡像 ' : ''}
-                  {mirrorBottom ? '練習鏡像' : !mirrorTop ? '無鏡像' : ''}
-                </span>
-              </div>
-            </div>
-
-            {/* Segment Choice */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-extrabold text-cocoa">匯出片段範圍</label>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  disabled={!hasClipRange}
-                  onClick={() => setRangeMode('clip')}
-                  className={`p-2.5 rounded-2xl border text-left text-xs font-bold transition ${
-                    rangeMode === 'clip' && hasClipRange
-                      ? 'bg-[#FDF6E3] border-butter text-ink'
-                      : 'bg-card border-line text-oatgray'
-                  } disabled:opacity-45`}
-                >
-                  <div>✂️ 僅匯出設定片段</div>
-                  <div className="font-mono text-[11px] mt-0.5">
-                    {hasClipRange && effectiveEndSec !== null
-                      ? `${formatTimecode(effectiveStartSec, false)} ~ ${formatTimecode(effectiveEndSec, false)}`
-                      : '尚未設定結束時間'}
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRangeMode('full')}
-                  className={`p-2.5 rounded-2xl border text-left text-xs font-bold transition ${
-                    rangeMode === 'full' || !hasClipRange
-                      ? 'bg-[#FDF6E3] border-butter text-ink'
-                      : 'bg-card border-line text-oatgray'
-                  }`}
-                >
-                  <div>🎬 從起點播到結尾</div>
-                  <div className="font-mono text-[11px] mt-0.5">
-                    從 MV {formatTimecode(mvStartSec, false)} 開始（隨時可停）
-                  </div>
-                </button>
-              </div>
-            </div>
-
-            {/* Audio track choice */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-extrabold text-cocoa">成品影片聲音來源</label>
-              <div className="grid grid-cols-4 gap-1.5 text-xs font-bold">
-                {(
-                  [
-                    ['mv', '只播 MV'],
-                    ['practice', '只播練習'],
-                    ['both', '雙聲混合'],
-                    ['mute', '靜音'],
-                  ] as const
-                ).map(([m, label]) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setExportAudio(m)}
-                    className={`py-2 rounded-xl border transition ${
-                      exportAudio === m
-                        ? 'bg-butter border-[#DFB64E] text-ink'
-                        : 'bg-card border-line text-cocoa'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <label className="flex items-center justify-between p-2.5 rounded-2xl bg-card2 text-xs font-bold text-ink cursor-pointer">
-              <span>在成品上保留九宮格對齊中線</span>
-              <input
-                type="checkbox"
-                checked={includeGrid}
-                onChange={(e) => setIncludeGrid(e.target.checked)}
-                className="w-4 h-4 accent-[#C48E63]"
-              />
-            </label>
-
-            <button
-              onClick={handleStartExport}
-              className="btn-butter w-full py-3 text-sm font-extrabold flex items-center justify-center gap-2"
-            >
-              <Download className="w-4 h-4" />
-              開始合成並排對比影片（MV {formatSpeedLabel(mvSpeed)} / 我的{' '}
-              {formatSpeedLabel(practiceSpeed)}）
-            </button>
-
-            <button
-              onClick={() => {
-                onClose();
-                onEnterCleanMode();
-              }}
-              className="w-full py-2 text-xs font-bold text-oatgray hover:text-ink transition"
-            >
-              或點此改用「🎬 純淨錄影模式」搭配螢幕錄影
+              <Upload className="w-4 h-4" />
+              從相簿挑選我的練舞影片
             </button>
           </div>
         ) : status === 'recording' ? (
@@ -393,8 +361,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
             <div className="space-y-1">
               <div className="text-sm font-extrabold text-ink">
-                正在即時合成對比影片（MV {formatSpeedLabel(mvSpeed)} / 我的{' '}
-                {formatSpeedLabel(practiceSpeed)}）
+                {exportKind === 'solo'
+                  ? `正在合成我的練舞影片（${formatSpeedLabel(practiceSpeed)}）`
+                  : `正在合成上下對比影片（MV ${formatSpeedLabel(mvSpeed)} / 我的 ${formatSpeedLabel(practiceSpeed)}）`}
               </div>
               <div className="text-xs text-oatgray font-mono">
                 {elapsedSec.toFixed(1)}s / {totalSec.toFixed(1)}s · {progressPct}%
@@ -409,7 +378,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
             <div className="grid grid-cols-2 gap-2 pt-1">
               <button
-                onClick={handleStopEarly}
+                onClick={() => handleRef.current?.stopEarly()}
                 className="btn-butter py-2.5 text-xs font-extrabold flex items-center justify-center gap-1.5"
               >
                 <Square className="w-3.5 h-3.5 fill-current" />
@@ -426,21 +395,19 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               </button>
             </div>
           </div>
-        ) : (
+        ) : status === 'done' && result ? (
           <div className="space-y-3">
             <div className="text-xs font-extrabold text-[#2D5A35] bg-[#E8F2E6] px-3 py-2 rounded-2xl text-center">
-              🎉 對比影片合成完成！（{((result?.blob.size || 0) / (1024 * 1024)).toFixed(2)} MB）
+              🎉 影片合成完成！（{(result.blob.size / (1024 * 1024)).toFixed(2)} MB）
             </div>
-            {result && (
-              <div className="rounded-2xl overflow-hidden bg-espresso border border-line">
-                <video
-                  src={result.previewUrl}
-                  controls
-                  playsInline
-                  className="w-full max-h-64 object-contain mx-auto"
-                />
-              </div>
-            )}
+            <div className="rounded-2xl overflow-hidden bg-espresso border border-line">
+              <video
+                src={result.previewUrl}
+                controls
+                playsInline
+                className="w-full max-h-64 object-contain mx-auto"
+              />
+            </div>
             <button
               onClick={() => void handleSave(false)}
               className="btn-butter w-full py-3 text-sm font-extrabold flex items-center justify-center gap-2"
@@ -453,12 +420,300 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               className="btn-bobo w-full py-2.5 text-xs font-bold flex items-center justify-center gap-1.5"
             >
               <Download className="w-4 h-4" />
-              直接下載檔案 ({result?.fileName})
+              直接下載檔案 ({result.fileName})
+            </button>
+            <button
+              onClick={() => {
+                if (result.previewUrl) URL.revokeObjectURL(result.previewUrl);
+                setResult(null);
+                setStatus('idle');
+              }}
+              className="w-full py-1.5 text-xs font-bold text-oatgray hover:text-ink"
+            >
+              ← 返回重新選擇匯出方式
             </button>
             {saveToast && (
               <p className="text-xs font-bold text-center text-cocoa bg-card2 py-1.5 px-3 rounded-xl">
                 {saveToast}
               </p>
+            )}
+          </div>
+        ) : (
+          <div className="space-y-3.5">
+            {status === 'error' && (
+              <div className="p-3 rounded-2xl bg-[#FCECEB] border border-[#ECC3C0] text-xs font-bold text-cupred">
+                ⚠️ {errorMsg}
+              </div>
+            )}
+
+            {/* 2-Tab Export Mode Switcher */}
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-card2 text-xs font-extrabold">
+              <button
+                onClick={() => setExportKind('solo')}
+                className={`py-2 rounded-xl transition ${
+                  exportKind === 'solo' ? 'bg-caramel text-[#FFFDF9] shadow-sm' : 'text-cocoa'
+                }`}
+              >
+                💃 只匯出我的影片
+              </button>
+              <button
+                onClick={() => setExportKind('dual')}
+                className={`py-2 rounded-xl transition ${
+                  exportKind === 'dual' ? 'bg-butter text-ink shadow-sm' : 'text-cocoa'
+                }`}
+              >
+                🎬 上下並排對比片
+              </button>
+            </div>
+
+            {exportKind === 'solo' ? (
+              /* ---------- TAB A: SOLO PRACTICE MP4 (Works even in YouTube Mode!) ---------- */
+              <div className="space-y-3">
+                <div className="p-3.5 rounded-2xl bg-[#FDF6E3] border border-[#EBD494] space-y-1.5 text-xs">
+                  <div className="font-extrabold text-ink">
+                    ✨ 直接輸出妳調整後的個人影片（免 MV 檔！）
+                  </div>
+                  <div className="flex items-center justify-between text-cocoa">
+                    <span>匯出倍速</span>
+                    <span className="font-mono font-extrabold text-ink">
+                      {formatSpeedLabel(practiceSpeed)}
+                      {practiceRecordedSpeed < 1
+                        ? `（原 ${practiceRecordedSpeed}x 還原）`
+                        : ''}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-cocoa">
+                    <span>片段範圍</span>
+                    <span className="font-mono font-bold text-ink">
+                      {formatTimecode(practiceStartSec, false)} ~{' '}
+                      {soloEndSec !== null ? formatTimecode(soloEndSec, false) : '結尾'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-cocoa">
+                    <span>畫面效果</span>
+                    <span className="font-bold text-ink">
+                      {bottomCrop.zoom > 1 ? `放大 ${bottomCrop.zoom.toFixed(1)}x` : '原比例'}
+                      {mirrorBottom ? ' · 鏡像' : ''}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Clip vs Full */}
+                {soloEndSec !== null && (
+                  <div className="grid grid-cols-2 gap-2 text-xs font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setRangeMode('clip')}
+                      className={`p-2.5 rounded-2xl border text-left ${
+                        rangeMode === 'clip'
+                          ? 'bg-[#FDF6E3] border-butter text-ink'
+                          : 'bg-card border-line text-oatgray'
+                      }`}
+                    >
+                      <div>✂️ 僅匯出設定片段</div>
+                      <div className="font-mono text-[11px] mt-0.5">
+                        {formatTimecode(practiceStartSec, false)} ~ {formatTimecode(soloEndSec, false)}
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRangeMode('full')}
+                      className={`p-2.5 rounded-2xl border text-left ${
+                        rangeMode === 'full'
+                          ? 'bg-[#FDF6E3] border-butter text-ink'
+                          : 'bg-card border-line text-oatgray'
+                      }`}
+                    >
+                      <div>🎬 從起點到結尾</div>
+                      <div className="font-mono text-[11px] mt-0.5">隨時可按完成</div>
+                    </button>
+                  </div>
+                )}
+
+                {/* Audio & Grid toggles */}
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSoloAudio((v) => !v)}
+                    className={`py-2 px-3 rounded-2xl border text-xs font-extrabold flex items-center justify-center gap-1.5 ${
+                      soloAudio
+                        ? 'bg-card border-caramel text-ink'
+                        : 'bg-card2 border-line text-oatgray'
+                    }`}
+                  >
+                    {soloAudio ? <Volume2 className="w-3.5 h-3.5 text-caramel" /> : <VolumeX className="w-3.5 h-3.5" />}
+                    {soloAudio ? '保留原音' : '靜音輸出'}
+                  </button>
+                  <label className="py-2 px-3 rounded-2xl bg-card2 border border-line text-xs font-bold text-ink flex items-center justify-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={includeGrid}
+                      onChange={(e) => setIncludeGrid(e.target.checked)}
+                      className="w-4 h-4 accent-[#C48E63]"
+                    />
+                    保留對齊格線
+                  </label>
+                </div>
+
+                <button
+                  onClick={() => void handleStartSoloExport()}
+                  className="btn-quokka w-full py-3 text-sm font-extrabold flex items-center justify-center gap-2"
+                >
+                  <Download className="w-4 h-4" />
+                  立即合成並下載我的影片 (MP4)
+                </button>
+              </div>
+            ) : !localMvUrl ? (
+              /* ---------- TAB B-1: DUAL COMPARISON — Seamless 1-Tap MV File Add (No Mode Reset!) ---------- */
+              <div className="space-y-3">
+                <div className="p-3.5 rounded-2xl bg-card2 border border-line text-xs text-cocoa leading-relaxed space-y-1.5">
+                  <div className="font-extrabold text-ink">
+                    🎬 補選一次 MV 檔，就能直接合成上下對比 MP4！
+                  </div>
+                  <p>
+                    妳剛剛在 YouTube 模式調好的<strong>起點、結束時間、倍速與放大裁切會全部自動保留</strong>！而且這首歌只要選過一次 MV 檔，手機會自動記住，以後換新練習片就能一鍵直出 MP4。
+                  </p>
+                </div>
+
+                <button
+                  onClick={() => modalMvInputRef.current?.click()}
+                  className="btn-butter w-full py-3 px-4 text-sm font-extrabold flex items-center justify-center gap-2"
+                >
+                  <Upload className="w-4 h-4" />
+                  📂 補選 MV 影片檔 ➜ 直接合成對比 MP4
+                </button>
+
+                <button
+                  onClick={() => {
+                    onClose();
+                    onEnterCleanMode();
+                  }}
+                  className="btn-bobo w-full py-2.5 text-xs font-bold flex items-center justify-center gap-1.5 text-cocoa"
+                >
+                  <Video className="w-3.5 h-3.5" />
+                  或改用「純淨錄影模式」搭配螢幕錄影
+                </button>
+              </div>
+            ) : (
+              /* ---------- TAB B-2: DUAL COMPARISON MP4 READY ---------- */
+              <div className="space-y-3">
+                <div className="p-3.5 rounded-2xl bg-card2 space-y-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-cocoa font-bold">目前對齊設定</span>
+                    <span className="font-mono font-extrabold text-ink">
+                      {layout === 'vertical' ? '上下 720×1280' : '左右 1280×720'} · MV{' '}
+                      {formatSpeedLabel(mvSpeed)} / 我的 {formatSpeedLabel(practiceSpeed)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-cocoa font-bold">片段區間 / 構圖</span>
+                    <span className="font-mono font-bold text-cocoa">
+                      {formatTimecode(effectiveStartMvSec, false)} ~{' '}
+                      {effectiveEndMvSec !== null ? formatTimecode(effectiveEndMvSec, false) : '結尾'}
+                      {topCrop.zoom > 1 || bottomCrop.zoom > 1 ? ' · 含裁切放大' : ''}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Segment Choice */}
+                <div className="grid grid-cols-2 gap-2 text-xs font-bold">
+                  <button
+                    type="button"
+                    disabled={!hasDualClipRange}
+                    onClick={() => setRangeMode('clip')}
+                    className={`p-2.5 rounded-2xl border text-left transition ${
+                      rangeMode === 'clip' && hasDualClipRange
+                        ? 'bg-[#FDF6E3] border-butter text-ink'
+                        : 'bg-card border-line text-oatgray'
+                    } disabled:opacity-45`}
+                  >
+                    <div>✂️ 僅匯出設定片段</div>
+                    <div className="font-mono text-[11px] mt-0.5">
+                      {hasDualClipRange && effectiveEndMvSec !== null
+                        ? `${formatTimecode(effectiveStartMvSec, false)} ~ ${formatTimecode(effectiveEndMvSec, false)}`
+                        : '尚未設定結束時間'}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRangeMode('full')}
+                    className={`p-2.5 rounded-2xl border text-left transition ${
+                      rangeMode === 'full' || !hasDualClipRange
+                        ? 'bg-[#FDF6E3] border-butter text-ink'
+                        : 'bg-card border-line text-oatgray'
+                    }`}
+                  >
+                    <div>🎬 從起點播到結尾</div>
+                    <div className="font-mono text-[11px] mt-0.5">
+                      從 MV {formatTimecode(mvStartSec, false)} 開始
+                    </div>
+                  </button>
+                </div>
+
+                {/* Audio track choice */}
+                <div className="space-y-1.5">
+                  <label className="text-xs font-extrabold text-cocoa">成品影片聲音來源</label>
+                  <div className="grid grid-cols-4 gap-1.5 text-xs font-bold">
+                    {(
+                      [
+                        ['mv', '只播 MV'],
+                        ['practice', '只播練習'],
+                        ['both', '雙聲混合'],
+                        ['mute', '靜音'],
+                      ] as const
+                    ).map(([m, label]) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setExportAudio(m)}
+                        className={`py-2 rounded-xl border transition ${
+                          exportAudio === m
+                            ? 'bg-butter border-[#DFB64E] text-ink'
+                            : 'bg-card border-line text-cocoa'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="flex items-center justify-between p-2.5 rounded-2xl bg-card2 text-xs font-bold text-ink cursor-pointer">
+                  <span>在成品上保留九宮格對齊中線</span>
+                  <input
+                    type="checkbox"
+                    checked={includeGrid}
+                    onChange={(e) => setIncludeGrid(e.target.checked)}
+                    className="w-4 h-4 accent-[#C48E63]"
+                  />
+                </label>
+
+                <button
+                  onClick={() => void handleStartDualExport()}
+                  className="btn-butter w-full py-3 text-sm font-extrabold flex items-center justify-center gap-2"
+                >
+                  <Download className="w-4 h-4" />
+                  開始合成上下並排對比 MP4
+                </button>
+
+                <div className="flex items-center justify-between text-[11px] font-bold text-oatgray px-1">
+                  <button
+                    onClick={() => modalMvInputRef.current?.click()}
+                    className="underline hover:text-ink"
+                  >
+                    更換本機 MV 檔
+                  </button>
+                  <button
+                    onClick={() => {
+                      onClose();
+                      onEnterCleanMode();
+                    }}
+                    className="underline hover:text-ink"
+                  >
+                    改用純淨錄影模式
+                  </button>
+                </div>
+              </div>
             )}
           </div>
         )}
